@@ -46,6 +46,8 @@ test('W1: two-guide screws keep their piece frame through planOf -> applyPlan (t
   twoGuides();
   assert.ok(St.pieceFrames(), 'piece frames on the bar');
   assert.ok(S.screws.length >= 2 && S.screws.every(sc => sc.part === -1 || sc.part === 1), 'every screw on a piece frame: ' + JSON.stringify(S.screws.map(s => s.part)));
+  // (a production STL is always of a built guide, and its key covers what the build found: the seat, the wrap; Denetim 9 B4/B5)
+  await St.regenerate(); assert.ok(S.result && S.result.parts && S.result.parts.length === 2, 'both guides built');
   $('surgeon').value = 'Dr Y'; S.screws.forEach(sc => St.stamp(sc));
   const before = S.screws.map(sc => ({ part: sc.part, e: entryOf(sc) })), key0 = St.prodKey();
   const saved = St.clone(St.planOf());

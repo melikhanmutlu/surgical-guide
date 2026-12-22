@@ -84,7 +84,9 @@ window.AnkMirror = (function () {
   }
 
   // ---------- the template ----------
-  const keyOf = () => { const ri = A.roiInfo(); return S.red && ri && ri.bilateral && ri.other && ri.other.length ? ri.other.map(o => o.label).join(',') + '|' + ri.mid + '|' + A.pieces().map(p => p.label).join(',') : ''; };
+  const keyOf = () => { const ri = A.roiInfo(); return S.red && ri && ri.bilateral && ri.other && ri.other.length ? ri.other.map(o => o.label).join(',') + '|' + ri.mid + '|' + A.pieces().map(p => p.label).join(',') + '|' + tibKey() : ''; };
+  // the template is fitted to the tibia where it lies: a moved or edited tibia (or an edit on the other leg) asks for a new fit
+  const tibKey = () => { const p = A.pieces().find(q => q.role === 'tibia'); return (p ? JSON.stringify([p.shape, p.t.toArray(), p.q.toArray()]) : '') + (window.SegEdit && SegEdit.key ? SegEdit.key() : ''); };
   function crop(label) {
     const r = S.red, L = A.labels(); let b = [r.nx, r.ny, r.nz, -1, -1, -1];
     for (let k = 0, v = 0; k < r.nz; k++) for (let j = 0; j < r.ny; j++) for (let i = 0; i < r.nx; i++, v++) if (L[v] === label) { if (i < b[0]) b[0] = i; if (j < b[1]) b[1] = j; if (k < b[2]) b[2] = k; if (i > b[3]) b[3] = i; if (j > b[4]) b[4] = j; if (k > b[5]) b[5] = k; }
@@ -190,7 +192,7 @@ window.AnkMirror = (function () {
   bus.addEventListener('ankPieces', () => { if (tpl && tpl.key !== keyOf()) tpl = null; last = null; showMesh(); render(); });
   bus.addEventListener('caseType', () => { if (!on()) { tpl = null; shown = false; } showMesh(); render(); });
   bus.addEventListener('volume', () => { tpl = null; last = null; });
-  bus.addEventListener('changed', () => { if (on()) render(); });
+  bus.addEventListener('changed', () => { if (!on()) return; if (tpl && !job && tpl.key !== keyOf()) { tpl = null; last = null; shown = false; showMesh(); } render(); });
   render();
   return { build, align, template: () => tpl, horn, icp, fwd, inv, tplDist, FIT };
 })();

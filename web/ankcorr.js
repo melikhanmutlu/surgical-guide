@@ -177,9 +177,16 @@ window.AnkCorr = (function () {
         <p class="hint more">${xl('Fibula ve diğer parçalar yerinde gösterilir. Testere payı (yarık) hesaba katılmadı.')}</p>` : stale ? `<p class="hint">${xl('Kesi ya da açı değişti; önizleme yeniden hesaplanacak.')}</p>` : ''}`;
     const b = $('acShow'); if (b) b.addEventListener('click', () => toggle());
   }
+  // the planned opening, from the cut and the bone's section (no preview or guide needed), kept until the plan changes
+  let op = { key: '', open: 0 };
+  function openNow() {
+    const f = G.frame(); if (!f) return 0;
+    const key = keyOf() + f.p.shape; if (op.key !== key) { const o = geom(); op = { key, open: o ? o.open : 0 }; }
+    return op.open;
+  }
   function checks() {
-    if (!on() || !live() || !(res.info.open > LIM.open)) return [];
-    return [['warn', 'Uyarı', xl(`Kama açılması ${fmt(res.info.open, 1)} mm; ${LIM.open} mm üstünde menteşe korteksi kırılabilir (örnek eşik, klinik karar).`), 'ank']];
+    const open = on() ? openNow() : 0; if (!(open > LIM.open)) return [];
+    return [['warn', 'Uyarı', xl(`Kama açılması ${fmt(open, 1)} mm; ${LIM.open} mm üstünde menteşe korteksi kırılabilir (örnek eşik, klinik karar).`), 'ank']];
   }
   (window.ExtraChecks = window.ExtraChecks || []).push(checks);
   // the files of the package: the corrected tibia (and talus) in the plan frame, for checking the plate and bending

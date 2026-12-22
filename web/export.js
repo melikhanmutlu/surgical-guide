@@ -179,6 +179,9 @@ window.Exports = (function () {
       const n = V(...ref.n); push({ tur: 'düzlem', ad: 'Orta sagittal düzlem', sistem: frame, p: vec(n.clone().multiplyScalar(ref.d)), yon: vec(n) });
     }
     if (S.anchor) St.planesWorld().forEach((pw, i) => push({ tur: 'düzlem', ad: `Kesi ${i + 1}`, sistem: frame, p: vec(pw.p), yon: vec(pw.N), d1: pw.w, not: 'yuva genişliği mm' }));
+    // the horizontal cut of a marginal resection (Denetim 9: the file held only the two upright cuts)
+    const M = S.anchor && S.lesion.marginal != null && St.margPlane ? St.margPlane() : null;
+    if (M) push({ tur: 'düzlem', ad: 'Yatay kesi (marjinal)', sistem: frame, p: vec(M.p), yon: vec(M.N), d1: M.w, not: 'yuva genişliği mm; yön kalan kemikten rezeke parçaya' }); // i18n-skip: exported file content (fixed Turkish schema)
     const si = S.result ? S.result.screwInfo : [];
     si.forEach((x, i) => { if (x.ok) push({ tur: 'eksen', ad: `Vida ${i + 1}`, sistem: frame, p: vec(x.s.entry), yon: vec(x.s.dir), d1: x.s.sc.d, d2: x.s.sc.len, not: 'giriş noktası, yön; çap ve boy mm' }); }); // i18n-skip: exported file content (fixed Turkish schema)
     if (window.Implants) (Implants.summary() || []).forEach(x => { if (x.platform_lps_mm) push({ tur: 'eksen', ad: `İmplant ${x.no}`, sistem: frame, p: x.platform_lps_mm, yon: x.eksen.map(v => -v), d1: x.cap_mm, d2: x.boy_mm, not: 'platform, apekse yön; çap ve boy mm' }); }); // i18n-skip: exported file content (fixed Turkish schema)

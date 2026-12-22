@@ -77,6 +77,18 @@ test('editsAt: a painted cell below the threshold is bone, an erased one is not'
   assert.equal(St.editsAt(null, S.red), null);
 });
 
+// 128 is the threshold itself: a painted region sent as 128 put the production surface up to 1 mm inside the painted bone
+// (the preview draws it on its outer side), and the printed guide would not seat on that bone (Denetim 9)
+test('a painted region goes to production as full bone (255), so its surface is where the preview draws it', async () => {
+  const c0 = St.guideRequest(ctx()), OUT = [14, 0, -25.5];
+  await stroke('paint', OUT);
+  const M = SE().masks(); assert.ok(M && M.add.some(x => x), 'the stroke painted cells');
+  const E = St.editsAt(M, S.red), q = St.guideRequest(ctx()), a = maskOf(c0), b = maskOf(q); let painted = 0, weak = 0;
+  for (let i = 0; i < b.length; i++) { if (!E.add(cellWorld(q, i)) || b[i] < 128) continue; painted++; if (a[i] < 128 && b[i] !== 255) weak++; }
+  assert.ok(painted > 20, `painted cells in the request (${painted})`);
+  assert.equal(weak, 0, `${weak} of ${painted} painted cells are sent as less than full bone`);
+});
+
 test('an AI mask (no threshold): an information row says the production surface is the 0.8 mm grid', () => {
   const m0 = S.segMethod;
   try {

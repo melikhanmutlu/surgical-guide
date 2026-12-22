@@ -614,8 +614,8 @@ def _mesh_check(data):
 # What keeps a watertight STL from working on the table, measured on the grid the STL is cut from:
 #   thin_wall    a patch of guide wall thinner than PRINT_MIN_WALL mm (a ball of that diameter does not fit), larger
 #                than PRINT_THIN_PATCH_MM3: breaks in printing or in the hand. Edges and corners of a thick body also
-#                lose voxels to the ball; only voxels at least one voxel deep inside the body count, so a sharp edge is
-#                not a thin wall
+#                lose voxels to the ball; only voxels at least one voxel deep inside the body, or further than
+#                PRINT_RIM_MM from where the ball fits, count, so a sharp edge is not a thin wall
 #   bone_overlap guide material inside the bone: the guide cannot sit where it was planned
 #   undercut     guide material in the bone's shadow along the insertion direction: it cannot be put on along it
 PRINT_MIN_WALL = 1.0      # mm, the thinnest wall a resin print of a cutting guide keeps (sample value; clinical team)
@@ -623,6 +623,11 @@ PRINT_TOL_MM3 = 1.0       # mm3 of guide in bone / in the shadow tolerated (a fe
 # a thin patch this large is a wall, not the feathered rim where the shell meets the wrap line (on a real CT guide the
 # rim's largest thin patch was 1 mm3, spread along the edge)
 PRINT_THIN_PATCH_MM3 = 2.0
+PRINT_RIM_MM = 0.5         # mm, how far a sharp edge of a thick body reaches past the ball (sample value)
+# a wall of 1-2 cells, measured with all its cells (the limit above counts core cells only): 5 mm3 is about 3.5 x 3.5 mm of
+# a 0.4 mm sheet. Between the two limits it is a small tongue at an edge, reported but not blocking (the default real CT
+# sample has one of 2.2 mm3, 1.8 x 1.2 x 3.8 mm). Sample value, waits for clinical approval
+PRINT_THIN_SHEET_MM3 = 5.0
 
 
 def _ball(rad):
@@ -637,7 +642,7 @@ def print_checks(inside, bone, shadow, r):
     v3 = r * r * r
     out = {"bone_overlap_mm3": round(float(np.count_nonzero(inside & bone)) * v3, 2),
            "undercut_mm3": round(float(np.count_nonzero(inside & shadow)) * v3, 2) if shadow is not None else 0.0,
-           "thin_wall_mm3": 0.0, "thin_patch_mm3": 0.0, "min_wall_mm": PRINT_MIN_WALL}
+           "thin_wall_mm3": 0.0, "thin_patch_mm3": 0.0, "thin_edge_mm3": 0.0, "min_wall_mm": PRINT_MIN_WALL}
     idx = np.nonzero(inside.any(axis=(1, 2)))[0], np.nonzero(inside.any(axis=(0, 2)))[0], np.nonzero(inside.any(axis=(0, 1)))[0]
     if not all(len(a) for a in idx):
         return out
@@ -647,13 +652,23 @@ def print_checks(inside, bone, shadow, r):
     ball = _ball(PRINT_MIN_WALL / 2 / r)
     opened = ndi.binary_dilation(ndi.binary_erosion(g, ball), ball)
     core = ndi.binary_erosion(g, ndi.generate_binary_structure(3, 1))
-    thin = g & ~opened & core
-    # isolated voxels are meshing noise; a thin wall is a patch
-    lab, n = ndi.label(thin, ndi.generate_binary_structure(3, 3))
-    if n:
+    # a wall of 1-2 cells has no such core at all (0.2-0.5 mm was let through, Denetim 9): what lies further from the
+    # opened body than PRINT_RIM_MM is a wall however thin it is; the feathered edge of a thick body stays within it
+    near = ndi.binary_dilation(opened, _ball(PRINT_RIM_MM / r))
+    thin = g & ~opened
+    # isolated voxels are meshing noise; a thin wall is a patch. The two rules are measured apart: a sharp edge leaves a
+    # little of each, side by side, and is still no wall
+    for part, sheet in ((thin & core, False), (thin & ~near, True)):
+        lab, n = ndi.label(part, ndi.generate_binary_structure(3, 3))
+        if not n:
+            continue
         sizes = np.bincount(lab.ravel())[1:]
-        out["thin_wall_mm3"] = round(float(sizes[sizes * v3 >= 0.2].sum()) * v3, 2)
-        out["thin_patch_mm3"] = round(float(sizes.max()) * v3, 2)
+        patch = float(sizes.max()) * v3
+        if sheet and patch <= PRINT_THIN_SHEET_MM3:
+            out["thin_edge_mm3"] = round(patch, 2)
+            continue
+        out["thin_wall_mm3"] = max(out["thin_wall_mm3"], round(float(sizes[sizes * v3 >= 0.2].sum()) * v3, 2))
+        out["thin_patch_mm3"] = max(out["thin_patch_mm3"], round(patch, 2))
     return out
 
 
@@ -1317,11 +1332,13 @@ def build_guide(req, progress=None):
         issues.append({"code": "not_manifold"})
     if pc["thin_patch_mm3"] > PRINT_THIN_PATCH_MM3:
         issues.append({"code": "thin_wall", "mm3": pc["thin_wall_mm3"], "min_wall_mm": PRINT_MIN_WALL})
+    elif pc["thin_edge_mm3"] > PRINT_THIN_PATCH_MM3:
+        issues.append({"code": "thin_edge", "mm3": pc["thin_edge_mm3"], "min_wall_mm": PRINT_MIN_WALL})
     if pc["bone_overlap_mm3"] > PRINT_TOL_MM3:
         issues.append({"code": "bone_overlap", "mm3": pc["bone_overlap_mm3"]})
     if pc["undercut_mm3"] > PRINT_TOL_MM3:
         issues.append({"code": "undercut", "mm3": pc["undercut_mm3"]})
-    blocking = [i for i in issues if i["code"] != "resolution_coarsened" or i["coarser_than_preview"]]
+    blocking = [i for i in issues if i["code"] != "thin_edge" and (i["code"] != "resolution_coarsened" or i["coarser_than_preview"])]
     return {
         "stl_b64": base64.b64encode(data).decode("ascii"),
         "watertight": watertight,

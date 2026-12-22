@@ -12,6 +12,9 @@ window.Masks = (function () {
   const PALETTE = [0x46c98b, 0x4f8fe6, 0xe0a03a, 0x9b6ad6, 0x2bb0b0, 0xd46a9a, 0xc9a227, 0x7fb3d5], OTHER = 0x9aa5b1, BASE = 100000, MAXL = 8;
   const hex = c => '#' + c.toString(16).padStart(6, '0');
   let layers = defaults(), cur = 1, tool = null, radius = 3, seeds = null, seedRed = null, stroke = null, lastPaint = null;
+  // done: the marks the bone on screen was split by. Marks painted after it are a draft until "Ayır" is pressed: they
+  // are stored as such, and neither reopening, undo nor a new threshold applies them (Denetim 9 B7)
+  let done = null, commit = false;
   let planIdx = new Set([1]), active = false, msg = '', shown = '';
   const ctxOn = new Set(); let ctxLabels = null;
   function defaults() { return [{ name: 'Kemik A', color: PALETTE[0] }, { name: 'Kemik B', color: PALETTE[1] }]; }
@@ -78,10 +81,12 @@ window.Masks = (function () {
   }
 
   // ---------- the split ----------
+  const live = () => (seeds && seedRed === S.red && hasSeeds() ? seeds : null);
   // called by Studio.segment() right after the threshold mask is labelled (S.labels holds the plain components)
   function relabel() {
     active = false;
-    if (!seeds || seedRed !== S.red || !hasSeeds() || !S.labels) return false;
+    const seeds = commit ? live() : done && done.red === S.red ? done.seeds : null; commit = false; done = null;
+    if (!seeds || !S.labels) return false;
     const r = S.red, base = S.labels, touched = new Set();
     for (let v = 0; v < seeds.length; v++) if (seeds[v] && base[v] > 0) touched.add(base[v]);
     if (!touched.size) { msg = 'İşaretler eşiğin üstündeki kemiğe değmiyor.'; return false; }
@@ -103,7 +108,7 @@ window.Masks = (function () {
     let want = [...planIdx].map(i => BASE + i).filter(l => split.find(c => c.label === l));
     if (!want.length) want = [split[0].label];
     S.selected = new Set(want); planIdx = new Set(want.map(l => l - BASE));
-    active = true; msg = `${split.length} katmana ayrıldı.`;
+    active = true; done = { red: S.red, seeds: seeds.slice() }; msg = `${split.length} katmana ayrıldı.`;
     return true;
   }
   async function run() {
@@ -112,11 +117,11 @@ window.Masks = (function () {
     if (markedN() < 2) { msg = 'Ayırmak için en az iki kemiği kendi renginde işaretleyin; şu an yalnız bir etiket işaretli.'; status(); return; }
     if (St.unapproveAll) St.unapproveAll();
     if ($('segMode').value !== 'thr') { $('segMode').value = 'thr'; $('aiBox').hidden = true; $('thrBox').hidden = false; }
-    await St.segment(false);
+    commit = true; await St.segment(false);
     status(); St.emit('changed'); if (window.MPR) MPR.redraw();
   }
   async function clearAll() {
-    seeds = null; msg = 'İşaretler temizlendi.';
+    seeds = null; done = null; msg = 'İşaretler temizlendi.';
     if (active) await St.segment(false); else { status(); if (window.MPR) MPR.redraw(); }
     St.emit('changed');
   }
@@ -371,7 +376,7 @@ window.Masks = (function () {
     seeds = r.seeds; seedRed = S.red; planIdx = new Set([1]); cur = 1;
     if (St.unapproveAll) St.unapproveAll();
     if ($('segMode').value !== 'thr') { $('segMode').value = 'thr'; $('aiBox').hidden = true; $('thrBox').hidden = false; }
-    await St.segment(false);
+    commit = true; await St.segment(false);
     const mx = S.comps.find(c => c.label === BASE + 2), vox = S.red.sp[0] * S.red.sp[1] * S.red.sp[2] / 1000;
     // the condyles and the midline were found on the bone with the skull base: find them again on the mandible
     if (mx && window.Ref && Ref.compute) await Ref.compute(true);
@@ -398,7 +403,7 @@ window.Masks = (function () {
   });
   bus.addEventListener('volume', e => {
     if (tool) setTool(tool);
-    if (!(e.detail && e.detail.restoring)) { seeds = null; active = false; layers = defaults(); cur = 1; planIdx = new Set([1]); ctxOn.clear(); }
+    if (!(e.detail && e.detail.restoring)) { seeds = null; done = null; active = false; layers = defaults(); cur = 1; planIdx = new Set([1]); ctxOn.clear(); }
     occ = null; jawMsg = '';
     status(); renderList();
   });
@@ -408,16 +413,24 @@ window.Masks = (function () {
   function unrle(s, n, val, into) { let p = 0, c = 0; String(s).split(',').forEach(t => { const r = parseInt(t, 36) || 0; if (c) into.fill(val, p, Math.min(n, p + r)); p += r; c ^= 1; }); }
   (window.PlanExt = window.PlanExt || {}).masks = {
     label: 'Katmanlar (ayırma)', pre: true,
-    get: () => (hasSeeds() ? { dims: [S.red.nx, S.red.ny, S.red.nz], layers: layers.map(L => ({ name: L.name, color: L.color })), seeds: layers.map((L, i) => rle(seeds, i + 1)), plan: [...planIdx] } : null),
+    // seeds: the marks of the split on screen; draft: marks changed since; off: marks never split by
+    get: () => {
+      const a = active && done && done.red === S.red ? done.seeds : null, d = live(); if (!a && !d) return null;
+      const all = sd => layers.map((L, i) => rle(sd, i + 1)), same = a && d && a.every((x, i) => x === d[i]);
+      return Object.assign({ dims: [S.red.nx, S.red.ny, S.red.nz], layers: layers.map(L => ({ name: L.name, color: L.color })), seeds: all(a || d), plan: [...planIdx] }, a ? (same ? {} : { draft: d ? all(d) : [] }) : { off: 1 });
+    },
     async set(x) {
       const ok = x && S.red && Array.isArray(x.dims) && x.dims.join() === [S.red.nx, S.red.ny, S.red.nz].join() && Array.isArray(x.layers) && Array.isArray(x.seeds);
       const was = active;
-      if (!ok) { seeds = null; layers = defaults(); planIdx = new Set([1]); if (was) await St.segment(false); status(); return; }
+      if (!ok) { seeds = null; done = null; layers = defaults(); planIdx = new Set([1]); if (was) await St.segment(false); status(); return; }
       layers = x.layers.slice(0, MAXL).map((L, i) => ({ name: typeof L.name === 'string' ? L.name.slice(0, 40) : `Kemik ${String.fromCharCode(65 + i)}`, color: Number.isFinite(+L.color) ? +L.color : PALETTE[i] }));
-      seeds = new Uint8Array(N()); seedRed = S.red;
-      x.seeds.slice(0, layers.length).forEach((s, i) => unrle(s, seeds.length, i + 1, seeds));
+      const read = L => { const a = new Uint8Array(N()); L.slice(0, layers.length).forEach((s, i) => unrle(s, a.length, i + 1, a)); return a; };
+      seeds = read(x.seeds); seedRed = S.red;
       planIdx = new Set((Array.isArray(x.plan) ? x.plan : [1]).map(Number).filter(i => i >= 1 && i <= layers.length));
-      cur = 1; await St.segment(false); status(); if (window.MPR) MPR.redraw();
+      cur = 1;
+      if (x.off) { done = null; if (was) await St.segment(false); } else { commit = true; await St.segment(false); }
+      if (Array.isArray(x.draft)) seeds = read(x.draft);
+      status(); if (window.MPR) MPR.redraw();
     },
   };
   status();

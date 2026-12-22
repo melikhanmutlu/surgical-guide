@@ -46,7 +46,7 @@ window.AnkGuide = (function () {
 
   const clamp = (k, x) => Math.max(LIM[k][0], Math.min(LIM[k][1], +x));
   const prm = () => (st ? st.prm : Object.assign({ mat: 'unset', sleeve: 'printed' }, DEF));
-  const piece = () => (st ? A.pieces().find(p => p.name === st.piece && p.c.distanceTo(V(...st.c)) < 5) || A.pieces().find(p => p.c.distanceTo(V(...st.c)) < 5) || null : null);
+  const piece = () => (st ? A.pieceAt(st.c) : null);
   const r3 = q => [q.x, q.y, q.z].map(x => Math.round(x * 1000) / 1000);
 
   // ---------- geometry ----------
@@ -293,10 +293,13 @@ window.AnkGuide = (function () {
     if (!ready() || !St.serverGuide) return;
     const me = out, p = out.piece, r = S.red, F = new Float32Array(r.nx * r.ny * r.nz);
     const L = A.labels(); for (let i = 0; i < F.length; i++) if (L[i] === p.label) F[i] = 1;
+    // the brush and eraser edits, as the mandible's request has them (app.js segEdits): bone painted under the threshold
+    // is bone in the production too; of the painted cells only this piece's
+    const M = window.SegEdit && SegEdit.masks ? SegEdit.masks() : null, ed = M ? { add: M.add.map((x, i) => (x && F[i] ? 1 : 0)), del: M.del } : null;
     St.busy(true, xl('Üretim STL\'i sunucuda hazırlanıyor…'), { f: 0, restart: true });
     try {
       const thr = +($('thr') ? $('thr').value : 300);
-      const res = await St.serverGuide(Object.assign({ vol: S.vol, red: r, F, thr }, out.req), null, f => St.busy(true, xl('Üretim STL\'i sunucuda hazırlanıyor…'), { f }));
+      const res = await St.serverGuide(Object.assign({ vol: S.vol, red: r, F, thr, ed }, out.req), null, f => St.busy(true, xl('Üretim STL\'i sunucuda hazırlanıyor…'), { f }));
       if (me !== out) return;
       out.prod = res; St.emit('changed');
       if (!res.productionOk) St.alertMsg(xl('Sunucu üretim STL\'ini basıma uygun bulmadı: ') + (res.issues || []).map(i => i.code).join(', '));

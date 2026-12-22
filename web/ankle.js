@@ -339,7 +339,8 @@ window.Ankle = (function () {
   // the user's two clicks (world points on the shown pieces, taken back to the CT position of the clicked piece)
   function splitPiece(i, wa, wb) {
     const p = pieces[i]; if (!p) return false;
-    const a = toOwn(p, wa), b = toOwn(p, wb), keep = { t: p.t.clone(), q: p.q.clone() };
+    // (cut at the points as they are saved, so a reopened plan gives the same two pieces)
+    const a = V(...r3(toOwn(p, wa))), b = V(...r3(toOwn(p, wb))), keep = { t: p.t.clone(), q: p.q.clone() };
     const ls = splitLabels(a, b); if (!ls) return false;
     splits.push({ a: r3(a), b: r3(b) });
     pendSplit = { labels: ls, t: keep.t, q: keep.q };
@@ -388,7 +389,7 @@ window.Ankle = (function () {
         const b = box.get(p.label), PAD = Math.max(6, Math.ceil(10 / Math.min(...r.sp))), lo = [0, 1, 2].map(a => Math.max(0, b[a] - PAD)), hi = [0, 1, 2].map(a => Math.min([r.nx, r.ny, r.nz][a] - 1, b[a + 3] + PAD));
         const [cx, cy, cz] = [0, 1, 2].map(a => hi[a] - lo[a] + 1), m = new Uint8Array(cx * cy * cz);
         for (let k = 0; k < cz; k++) for (let j = 0; j < cy; j++) { const row = lo[0] + r.nx * (lo[1] + j + r.ny * (lo[2] + k)), o = cx * (j + cy * k); for (let i = 0; i < cx; i++) if (L[row + i] === p.label) m[o + i] = 1; }
-        const crop = { m: m.slice(), lo, nx: cx, ny: cy, nz: cz };
+        const crop = { m: m.slice(), lo, nx: cx, ny: cy, nz: cz }; p.shape = shapeOf(crop, p.size);
         const net = await St.blurNetsOf(m, cx, cy, cz);
         if (job !== buildJob) return;
         p.color = p.role === 'frag' ? PALETTE[fi++ % PALETTE.length] : FIXED;
@@ -407,6 +408,12 @@ window.Ankle = (function () {
     } finally { if (job === buildJob) { buildJob = null; St.busy(false); } }
   }
   function drop() { Object.keys(St.parts).filter(k => /^ank\d/.test(k)).forEach(k => St.setPart(k, null, null)); pieces = []; built = ''; sel = -1; metrics = []; attach(); }
+  // a short signature of a piece's voxels (box, count, FNV-1a), made once when the piece is built: an approval given on
+  // this bone counts only while the bone has this shape; an edit taken back gives the same signature again
+  function shapeOf(c, size) { let h = 0x811c9dc5; for (let v = 0; v < c.m.length; v++) h = Math.imul(h ^ c.m[v], 16777619); return `${c.lo.join('.')}/${c.nx}.${c.ny}.${c.nz}/${size}/${(h >>> 0).toString(36)}`; }
+  // the piece a plan item (a screw, the guide) was laid on, by the piece's saved centre: the nearest within 5 mm. Its name
+  // does not tell it: it can be changed, and two fragments of one malleolus share it
+  function pieceAt(c) { const x = Array.isArray(c) ? V(...c) : null; let b = null, bd = 5; if (x) pieces.forEach(p => { const d = p.c.distanceTo(x); if (d < bd) { bd = d; b = p; } }); return b; }
   // signed distance (mm, outside > 0) of a piece on its bounding box + 10 mm (at least 6 voxels): the measurements and
   // the joint landmarks (anklm.js: a medial gutter is 3-5 mm wide) sample it
   async function sdfOf(c) {
@@ -435,6 +442,8 @@ window.Ankle = (function () {
     const nr = { above: clampR('above', x && x.above != null ? x.above : roi.above), below: clampR('below', x && x.below != null ? x.below : roi.below), side: x && ['R', 'L'].includes(x.side) ? x.side : '' };
     if (nr.above === roi.above && nr.below === roi.below && nr.side === roi.side) return false;
     const keepPlan = pieces.length ? planGet() : null;
+    // another leg is planned: its side is found again (the report kept the first leg's side)
+    if (nr.side !== roi.side && !(roiInfo && nr.side === roiInfo.side)) { meta.side = ''; if (keepPlan) delete keepPlan.side; }
     roi = nr;
     if (edit) unapprove();
     if (on() && S.labels) { if (keepPlan) pend = Object.assign(keepPlan, { roi: nr }); built = ''; build(); }
@@ -541,9 +550,10 @@ window.Ankle = (function () {
     return out;
   }
   // the checks list while the case is an ankle (app.js renderChecks hands over when there is no mandible guide)
+  // every check of the case (this module's and the others'), the same list on the screen and in the report
+  function allChecks() { const out = checks(); (window.ExtraChecks || []).forEach(f => { try { f().forEach(c => out.push(c)); } catch (e) { /* optional */ } }); return out; }
   function renderChecks() {
-    const out = checks();
-    (window.ExtraChecks || []).forEach(f => { try { f().forEach(c => out.push(c)); } catch (e) { /* optional */ } });
+    const out = allChecks();
     S.crit = out.filter(o => o[0] === 'crit').length; S.checkList = out.slice();
     const rank = { crit: 0, warn: 1, ok: 2 }, infos = out.filter(o => o[0] === 'info'), main = out.filter(o => o[0] !== 'info').sort((a, b) => (rank[a[0]] ?? 3) - (rank[b[0]] ?? 3));
     if (!main.length) main.push(['ok', 'Uygun', 'Tüm kontroller geçti.']);
@@ -705,40 +715,52 @@ window.Ankle = (function () {
   // ---------- item approvals (plan M7.1): each screw, the cutting guide, the wedge and the drill guide ----------
   // An approval is kept with what it approved (a signature of the item and of its piece's motion); when the item
   // changes the approval no longer counts ("Plan değişti"). Stamps are not part of the plan's design hash (audit.js).
-  let appr = {};          // key -> { by, at, sig }
+  // dep: the shapes of the bones it was given on (and the drill guide's sleeve choice); each must still be there.
+  let appr = {};          // key -> { by, at, sig, dep }
+  let adoptPend = false;  // an opened plan's stamps from before dep: they take the shapes the plan was opened with
   const hsh = t => (window.Audit ? Audit.sha256(t).slice(0, 16) : String(t.length));
   const mot = p => (p ? JSON.stringify([[p.t.x, p.t.y, p.t.z].map(x => Math.round(x * 1000) / 1000), [p.q.x, p.q.y, p.q.z, p.q.w].map(x => Math.round(x * 1e5) / 1e5)]) : '');
+  const shapes = ps => [...new Set(ps.filter(Boolean).map(p => p.shape))];
   function items() {
     const out = [];
     if (window.AnkScrew) {
-      const is = AnkScrew.issues(), sc = AnkScrew.screws();
+      const is = AnkScrew.issues(), sc = AnkScrew.screws(), an = AnkScrew.analyse();
       sc.forEach((z, k) => {
-        const p = pieces.find(q => q.name === z.piece), same = sc.filter(y => y.kind === z.kind);
+        const p = pieceAt(z.c), same = sc.filter(y => y.kind === z.kind), a = an.find(y => y.s.id === z.id);
         out.push({ k: 'screw:' + hsh(JSON.stringify([z.kind, z.piece, z.E, z.d])), name: `${(AnkScrew.KIND[z.kind] || {}).name || 'Vida'} ${same.indexOf(z) + 1}`, go: 'stAnkS',
-          sig: hsh(JSON.stringify([z.kind, z.piece, z.E, z.d, z.D, z.L]) + mot(p)), crit: is.some(i => i.id === z.id && i.lvl === 'crit') });
+          sig: hsh(JSON.stringify([z.kind, z.piece, z.E, z.d, z.D, z.L]) + mot(p)), dep: shapes([p, ...((a && a.bones) || [])]), crit: is.some(i => i.id === z.id && i.lvl === 'crit') });
       });
       const dg = AnkScrew.drillInfo();
-      if (dg) out.push({ k: 'drill', name: 'Matkap guide\'ı', go: 'stAnkS', sig: hsh(JSON.stringify(AnkScrew.screws().filter(z => z.piece === dg.name)) + dg.name + mot(dg.piece)), crit: AnkScrew.drillChecks().some(c => c[0] === 'crit') });
+      if (AnkScrew.drillDue()) out.push({ k: 'drill', name: 'Matkap guide\'ı', go: 'stAnkS', sig: 'due', dep: shapes(sc.map(z => pieceAt(z.c))).concat(AnkScrew.drillMat()), crit: false, due: true });
+      if (dg) out.push({ k: 'drill', name: 'Matkap guide\'ı', go: 'stAnkS', sig: hsh(JSON.stringify(sc.filter(z => pieceAt(z.c) === dg.piece)) + dg.name + mot(dg.piece)), dep: shapes([dg.piece]).concat(dg.mat), crit: AnkScrew.drillChecks().some(c => c[0] === 'crit') });
     }
     // a guide or a plate that is planned (its settings are in the plan) but not built for the plan as it is now (a
     // setting changed, the case was reopened): an item that cannot be approved until it is built again, so the package
     // never goes out without it (it used to drop out of the list, and of the package, without a word)
-    const due = (k, name) => out.push({ k, name, go: 'stAnkG', sig: 'due', crit: false, due: true });
+    const due = (k, name) => { const f = window.AnkGuide && AnkGuide.frame(); out.push({ k, name, go: 'stAnkG', sig: 'due', dep: shapes([f && f.p]), crit: false, due: true }); };
     if (window.AnkGuide && AnkGuide.state() && !AnkGuide.ready()) due('guide', 'Kesi guide\'ı');
     if (window.AnkPlate && AnkPlate.state() && !AnkPlate.ready()) due('plate', 'Dış plak');
     if (window.AnkGuide && AnkGuide.ready()) {
-      const gs = AnkGuide.state(), o = AnkGuide.parts(), gp = pieces.find(q => q.name === gs.piece), ck = AnkGuide.checks();
+      const gs = AnkGuide.state(), o = AnkGuide.parts(), gp = o.piece, ck = AnkGuide.checks();
       const prod = o.prod && o.prod.productionOk ? [o.prod.volume, o.prod.stl.length] : null;
-      out.push({ k: 'guide', name: 'Kesi guide\'ı', go: 'stAnkG', sig: hsh(JSON.stringify([gs, prod]) + mot(gp)), crit: ck.some(c => c[0] === 'crit') });
-      if (o.wedge) out.push({ k: 'wedge', name: 'Kama', go: 'stAnkG', sig: hsh(JSON.stringify([gs.P, gs.n, gs.prm.off, gs.prm.tiltA, gs.prm.tiltB, gs.prm.deg]) + mot(gp)), crit: false });
+      out.push({ k: 'guide', name: 'Kesi guide\'ı', go: 'stAnkG', sig: hsh(JSON.stringify([gs, prod]) + mot(gp)), dep: shapes([gp]), crit: ck.some(c => c[0] === 'crit') });
+      if (o.wedge) out.push({ k: 'wedge', name: 'Kama', go: 'stAnkG', sig: hsh(JSON.stringify([gs.P, gs.n, gs.prm.off, gs.prm.tiltA, gs.prm.tiltB, gs.prm.deg]) + mot(gp)), dep: shapes([gp]), crit: false });
     }
     if (window.AnkPlate && AnkPlate.ready()) {
       const o = AnkPlate.parts(), gp = o.o.f.p, prod = o.prod && o.prod.productionOk ? [o.prod.volume, o.prod.stl.length] : null;
-      out.push({ k: 'plate', name: 'Dış plak', go: 'stAnkG', sig: hsh(JSON.stringify([AnkPlate.state(), window.AnkGuide && AnkGuide.state(), AnkPlate.screwList(), prod]) + mot(gp)), crit: AnkPlate.checks().some(c => c[0] === 'crit') });
+      out.push({ k: 'plate', name: 'Dış plak', go: 'stAnkG', sig: hsh(JSON.stringify([AnkPlate.state(), window.AnkGuide && AnkGuide.state(), AnkPlate.screwList(), prod]) + mot(gp)), dep: shapes([gp]), crit: AnkPlate.checks().some(c => c[0] === 'crit') });
     }
     return out;
   }
-  const itemOk = it => !it.due && !!(appr[it.k] && appr[it.k].sig === it.sig);
+  const depOk = (a, it) => !a.dep || a.dep.every(d => it.dep.includes(d) || pieces.some(p => p.shape === d));
+  const itemOk = it => !it.due && !!(appr[it.k] && appr[it.k].sig === it.sig && depOk(appr[it.k], it));
+  function adopt() {
+    if (!adoptPend || !pieces.length) return;
+    adoptPend = false; const its = items();
+    Object.entries(appr).forEach(([k, a]) => { const it = a.dep ? null : its.find(x => x.k === k) || (k === 'wedge' ? its.find(x => x.k === 'guide') : null); if (it) a.dep = it.dep; });
+  }
+  bus.addEventListener('planApplied', () => { if (!buildJob) adopt(); });
+  bus.addEventListener('ankPieces', () => { if (!S.restoring) adopt(); });     // (still being applied: 'planApplied' comes)
   function approveItem(k) {
     const it = items().find(x => x.k === k); if (!it) return false;
     const name = $('surgeon') ? $('surgeon').value.trim() : '', msg = t => { if ($('ankApprMsg')) $('ankApprMsg').textContent = xl(t); };
@@ -746,13 +768,13 @@ window.Ankle = (function () {
     if (!name) { msg('Önce onaylayan cerrahın adını yazın.'); return false; }
     if (it.due) { msg(`${xl(it.name)}: ${xl('plan değişti ya da vaka yeniden açıldı; önce yeniden oluşturun.')}`); return false; }
     if (it.crit) { msg(`${it.name}: kritik kontrol var; önce düzeltin.`); return false; }
-    appr[k] = { by: name, at: new Date().toISOString(), sig: it.sig }; renderAppr(); St.emit('changed'); return true;
+    appr[k] = { by: name, at: new Date().toISOString(), sig: it.sig, dep: it.dep }; renderAppr(); St.emit('changed'); return true;
   }
   const allItemsOk = () => items().every(itemOk);
   (window.PlanExt = window.PlanExt || {}).ankAppr = {
     label: 'Malleol öğe onayları',
     get: () => (on() && Object.keys(appr).length ? JSON.parse(JSON.stringify(appr)) : null),
-    set(x) { appr = {}; if (x && typeof x === 'object') Object.entries(x).slice(0, 60).forEach(([k, v]) => { if (/^(screw:[0-9a-f]{1,16}|guide|wedge|drill|plate)$/.test(k) && v && typeof v.by === 'string' && typeof v.sig === 'string') appr[k] = { by: v.by.slice(0, 120), at: typeof v.at === 'string' ? v.at.slice(0, 40) : '', sig: v.sig.slice(0, 40) }; }); renderAppr(); },
+    set(x) { appr = {}; adoptPend = false; if (x && typeof x === 'object') Object.entries(x).slice(0, 60).forEach(([k, v]) => { if (/^(screw:[0-9a-f]{1,16}|guide|wedge|drill|plate)$/.test(k) && v && typeof v.by === 'string' && typeof v.sig === 'string') appr[k] = { by: v.by.slice(0, 120), at: typeof v.at === 'string' ? v.at.slice(0, 40) : '', sig: v.sig.slice(0, 40), ...(Array.isArray(v.dep) ? { dep: v.dep.filter(d => typeof d === 'string').slice(0, 20).map(d => d.slice(0, 120)) } : {}) }; }); adoptPend = Object.values(appr).some(a => !a.dep); renderAppr(); },
   };
   (window.PendingHooks = window.PendingHooks || []).push(() => (on() && pieces.length ? [...(!red.ok ? ['Redüksiyon'] : []), ...items().filter(it => !itemOk(it)).map(it => it.name)] : []));
 
@@ -787,7 +809,7 @@ window.Ankle = (function () {
     if (window.AnkScrew && AnkScrew.screws().length) {
       const an = AnkScrew.analyse(), is = AnkScrew.issues();
       out.push(`<h2>${xl('Vidalar')}</h2><table><tr><th>${xl('Vida')}</th><th>${xl('Giriş')}</th><th>${xl('Çap')}</th><th>${xl('Boy (mm)')}</th><th>${xl('Karşı korteks (mm)')}</th><th>${xl('Geçtiği parçalar')}</th></tr>${an.map(z => `<tr><td>${esc(xl(`${(AnkScrew.KIND[z.s.kind] || {}).name || 'Vida'} ${AnkScrew.screws().filter(y => y.kind === z.s.kind).findIndex(y => y.id === z.s.id) + 1}`))}</td><td>${esc(xl(z.s.piece))}</td><td>Ø${fmt(z.s.D, 1)}</td><td>${z.s.L}</td><td>${z.lost || z.m.exit == null ? '–' : fmt(z.m.exit, 1)}</td><td>${z.lost ? '–' : esc(z.pieces.map(xl).join(' → '))}</td></tr>`).join('')}</table>
-        ${is.length ? `<ul>${is.map(i => `<li><b>${xl(i.lvl === 'crit' ? 'Kritik' : 'Uyarı')}</b> ${esc(xl(i.msg))}</li>`).join('')}</ul>` : ''}`);
+        ${is.length ? `<ul>${is.map(i => `<li><b>${xl(i.lvl === 'crit' ? 'Kritik' : 'Uyarı')}</b> ${esc(i.txt)}</li>`).join('')}</ul>` : ''}`);
     }
     const gi = window.AnkGuide && AnkGuide.ready() ? AnkGuide.info() : null;
     if (gi) {
@@ -800,6 +822,9 @@ window.Ankle = (function () {
         <tr><td>${xl('Malzeme')}</td><td>${esc(xl(m.name))} · ${xl(q.sleeve === 'metal' ? 'Metal kovan' : 'Basılı delik')}</td></tr>
         ${w ? `<tr><td>${xl('Kama')}</td><td>${fmt(w.deg, 1)}° (${xl('STL\'de ölçülen')} ${w.measured != null ? fmt(w.measured, 2) + '°' : '–'}) · ${xl('açılma')} ${fmt(w.open, 1)} mm</td></tr>` : ''}</table>`);
     }
+    const pi = window.AnkPlate && AnkPlate.ready() ? AnkPlate.info() : null;
+    if (pi) out.push(`<h2>${xl('Dış plak')}</h2><p>${fmt(pi.length, 0)} × ${fmt(AnkPlate.state().prm.W, 0)} × ${fmt(AnkPlate.state().prm.t, 1)} mm · ${esc(xl(pi.sys))} · ${xl('Üretim STL\'i')}: ${AnkPlate.parts().prod && AnkPlate.parts().prod.productionOk ? xl('hazır') : xl('alınmadı')}</p>
+      <table><tr><th>${xl('Vida')}</th><th>${xl('Çap')}</th><th>${xl('Boy (mm)')}</th><th>${xl('Kemikte (mm)')}</th><th>${xl('Kesiye uzaklık (mm)')}</th><th>${xl('Ekleme uzaklık (mm)')}</th></tr>${AnkPlate.screwList().map(r => `<tr><td>${xl(r.taraf === 'proksimal' ? 'Proksimal vida' : 'Distal vida')} ${r.no}</td><td>Ø${fmt(r.cap_mm, 1)}</td><td>${r.boy_mm == null ? '–' : r.boy_mm}</td><td>${f1(r.kemikte_mm)}</td><td>${f1(r.kesiye_mm)}</td><td>${f1(r.ekleme_mm)}</td></tr>`).join('')}</table>`);
     const sp = window.AnkScrew ? AnkScrew.LIM : null, lm = window.AnkLM ? AnkLM.LIM : null, jg = window.AnkGuide ? AnkGuide.JOINT : null;
     out.push(`<h2>${xl('Örnek eşikler')}</h2><p class="m">${xl('Aşağıdaki eşikler literatürden örnek değerlerdir; klinik ekip belirler ve onaylar.')}</p><ul>
       ${lm ? `<li>${xl(`Eklem basamağı ve aralığı ${lm.step} mm; medial açıklık ${lm.mcs} mm; tibiofibular açıklık ${lm.tfcs} mm; posterior parça %${lm.post}`)}</li>` : ''}
@@ -814,7 +839,8 @@ window.Ankle = (function () {
   function reportHTML(hashes) {
     const A = window.Audit, h = A ? A.planHash() : '', st = r => { const s = A ? A.status(r, h) : { state: 'none' }; return s.state === 'valid' ? `${xl('Onaylı')} · ${esc(s.e.name)}` : s.state === 'stale' ? xl('Plan değişti') : xl('Bekliyor'); };
     const rows = metrics.filter(m => m.role !== 'out').map(m => `<tr><td>${esc(m.name)}</td><td>${fmt(pieces[m.i].cm3, 1)}</td><td>${m.moved ? `${fmt(m.dist, 1)} mm · ${fmt(m.ang, 1)}°` : '–'}</td><td>${m.partner >= 0 ? esc(pieces[m.partner].name) : '–'}</td><td>${m.partner >= 0 ? fmt(m.contact, 0) : '–'}</td><td>${m.gap != null ? fmt(m.gap, 1) : '–'}</td><td>${fmt(m.over, 1)}</td></tr>`).join('');
-    const ck = checks().map(c => `<li><b>${esc(xl(c[1]))}</b> ${esc(c[2])}</li>`).join('');
+    const li = c => `<li><b>${esc(xl(c[1]))}</b> ${esc(xl(c[2]))}</li>`, all = allChecks(), main = all.filter(c => c[0] !== 'info');
+    const ck = (main.length ? main.sort((a, b) => (a[0] !== 'crit') - (b[0] !== 'crit')).map(li).join('') : `<li>${xl('Tüm kontroller geçti.')}</li>`) + all.filter(c => c[0] === 'info').map(li).join('');
     return `<!doctype html><html lang="tr"><head><meta charset="utf-8"><title>${xl('Malleol kırığı redüksiyon raporu')}</title>
       <style>body{font:14px/1.5 Inter,system-ui,sans-serif;color:#14181c;max-width:900px;margin:32px auto;padding:0 16px}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #d5dadf;padding:6px 8px;text-align:left}small,.m{color:#5b646e}</style></head><body>
       <h1>${xl('Malleol kırığı redüksiyon raporu')}</h1><p class="m">${xl('Araştırma prototipi · klinik kullanım için değil')}</p>
@@ -822,7 +848,7 @@ window.Ankle = (function () {
       <p>${xl('Taraf')}: ${meta.side === 'R' ? xl('Sağ ayak bileği') : meta.side === 'L' ? xl('Sol ayak bileği') : xl('Bilinmiyor')} · ${xl('Kırık tipi')}: ${meta.cls ? esc(xl(meta.cls)) : xl('Seçilmedi')}</p>
       <h2>${xl('Parçalar ve redüksiyon')}</h2><table><tr><th>${xl('Parça')}</th><th>cm³</th><th>${xl('Hareket')}</th><th>${xl('Komşu')}</th><th>${xl('Temas mm²')}</th><th>${xl('Aralık mm')}</th><th>${xl('Çakışma mm')}</th></tr>${rows}</table>
       ${reportExtra()}
-      <h2>${xl('Kontroller')}</h2><ul>${ck || `<li>${xl('Tüm kontroller geçti.')}</li>`}</ul>
+      <h2>${xl('Kontroller')}</h2><ul>${ck}</ul>
       <h2>${xl('Onay')}</h2><p>${xl('Redüksiyon')}: ${red.ok ? `${xl('Onaylı')} · ${esc(red.by)} · ${esc(red.at)}` : xl('Bekliyor')}</p>
       ${items().length ? `<ul>${items().map(it => `<li>${esc(xl(it.name))}: ${itemOk(it) ? `${xl('Onaylı')} · ${esc(appr[it.k].by)} · ${esc(appr[it.k].at)}` : appr[it.k] ? xl('Plan değişti') : xl('Bekliyor')}</li>`).join('')}</ul>` : ''}
       <p>${xl('Mühendis (teknik)')}: ${st('eng')}<br>${xl('Cerrah (klinik)')}: ${st('sur')}</p>
@@ -850,12 +876,18 @@ window.Ankle = (function () {
   }
   // every STL of the package is in one frame (the reduced model's); the file says which and how to go back to the CT
   function frameJSON(hashes) {
-    const g = window.AnkGuide && AnkGuide.ready() ? AnkGuide.state() : null, q4 = q => [q.x, q.y, q.z, q.w].map(x => Math.round(x * 1e6) / 1e6), m3 = v => [v.x, v.y, v.z].map(x => Math.round(x * 1000) / 1000);
+    const cr = window.AnkCorr ? AnkCorr.result() : null, dg = window.AnkScrew ? AnkScrew.drillInfo() : null;
+    const g = window.AnkGuide && AnkGuide.ready() ? AnkGuide.state() : null, q4 = q => [q.x, q.y, q.z, q.w].map(x => Math.round(x * 1e6) / 1e6), m3 = v => [v.x, v.y, v.z].map(x => Math.round(x * 1000) / 1000), m6 = v => [v.x, v.y, v.z].map(x => Math.round(x * 1e6) / 1e6);
     return JSON.stringify({
       cerceve: 'BT hasta koordinatları (DICOM LPS), mm; her parça planlanan (redükte) konumunda',
       frame: 'CT patient coordinates (DICOM LPS), mm; every piece in its planned (reduced) position',
       donusum: "x' = q (x - c) + c + t, q = [x, y, z, w] birim kuaterniyon; BT konumuna dönüş: x = q^-1 (x' - c - t) + c",
-      dosyalar: { 'redukte_model.stl': 'tüm parçalar', 'parcalar/*_redukte.stl': 'her parça ayrı', 'guide/*.stl': g ? `kesi guide'ı ve kama, "${g.piece}" parçasının hareketiyle taşınmış` : 'yok' },
+      dosyalar: { 'redukte_model.stl': 'tüm parçalar', 'parcalar/*_redukte.stl': 'her parça ayrı', 'guide/*.stl': g ? `kesi guide'ı ve kama, "${g.piece}" parçasının hareketiyle taşınmış` : 'yok',
+        ...(dg ? { 'guide/vida_matkap_*.stl': `vida matkap guide'ı, "${dg.piece.name}" parçasının hareketiyle taşınmış` } : {}),
+        ...(cr ? { 'duzeltme/*.stl': 'kama açıldıktan sonraki tibia ve talus: kesinin altı "duzeltme" dönüşüyle dönmüş' } : {}),
+        ...(window.AnkPlate && AnkPlate.ready() ? { 'plak/*.stl': 'dış plak, düzeltilmiş tibianın (duzeltme) üstünde; proksimal tibia yerinde' } : {}) },
+      // the wedge opening: the tibia under the cut plane and the talus, from their planned (reduced) position
+      duzeltme: cr ? (o => ({ aciklama: "x'' = R(eksen, aci) (x' - mentese) + mentese; yalnız kesi düzleminin altı (normalin tersi yönü) ve talus", aci_derece: o.deg, mentese: m3(toWorld(o.f.p, o.hinge)), eksen: m6(o.ax.clone().applyQuaternion(o.f.p.q)), kesi_noktasi: m3(toWorld(o.f.p, o.pl.p)), kesi_normali: m6(o.N.clone().applyQuaternion(o.f.p.q)) }))(cr.o) : undefined,
       parcalar: kept().map(p => ({ ad: p.name, c: m3(p.c), t: m3(p.t), q: q4(p.q), tasindi: moved(p) })),
       vidalar: window.AnkScrew ? AnkScrew.screws().map(z => { const w = AnkScrew.world(z); return { tur: z.kind, parca: z.piece, cap_mm: z.D, boy_mm: z.L, giris: w ? m3(w.E) : null, yon: w ? m3(w.d) : null }; }) : [],
       onaylar: Object.assign({ reduksiyon: red.ok ? { by: red.by, at: red.at } : null }, Object.fromEntries(items().map(it => [it.name, itemOk(it) ? { by: appr[it.k].by, at: appr[it.k].at } : null]))),
@@ -875,7 +907,7 @@ window.Ankle = (function () {
 
   // ---------- plan ----------
   function restore(x) {
-    meta = { side: x && ['R', 'L'].includes(x.side) ? x.side : meta.side, cls: x && CLASSES.includes(x.cls) ? x.cls : '' };
+    meta = { side: x && ['R', 'L', ''].includes(x.side) ? x.side : meta.side, cls: x && CLASSES.includes(x.cls) ? x.cls : '' };
     const num = a => Array.isArray(a) && a.every(v => Number.isFinite(+v)) ? a.map(Number) : null;
     pieces.forEach((p, i) => setMotion(i, V(), new T.Quaternion(), false));
     // each saved piece goes to the one piece that matches it best: centre within 8 mm and (when saved) a volume within
@@ -962,7 +994,8 @@ window.Ankle = (function () {
     const thrSeg = thrForType(), sepMissing = on() && /^Eşik/.test(S.segMethod || '') && !/eklem ayırma/.test(S.segMethod || '');
     if ((thrSeg || sepMissing) && !S.restoring && S.red && S.source && S.source.type !== 'sample' && !S.anchor && !pieces.some(moved) && St.segment) St.segment(false);
   });
-  bus.addEventListener('caseType', () => { if (on()) { renderMeta(); build(); } else { drop(); const b = St.parts.bone; if (b) { b.visible = true; b.obj.visible = true; St.renderParts(); } } render(); renderOut(); renderRoi(); });
+  // (leaving the ankle drops the pieces with their motions: the reduction approval goes with them; undo brings both back)
+  bus.addEventListener('caseType', () => { if (on()) { renderMeta(); build(); } else { drop(); unapprove(); const b = St.parts.bone; if (b) { b.visible = true; b.obj.visible = true; St.renderParts(); } } render(); renderOut(); renderRoi(); });
   let tmo = null;
   ['changed', 'planApplied', 'lock'].forEach(ev => bus.addEventListener(ev, () => { if (!on()) return; clearTimeout(tmo); tmo = setTimeout(() => { renderAppr(); renderOut(); renderChecks(); }, 120); }));
   ['st2', 'stRed', 'stAnkS', 'stAnkG', 'st7', 'stAnkOut'].forEach(id => $(id) && $(id).addEventListener('toggle', () => { if (!on()) return; show(); if (id === 'stAnkOut') renderOut(); }));
@@ -974,5 +1007,5 @@ window.Ankle = (function () {
     const A = window.Audit, h = A && pieces.length ? A.planHash() : '', both = !!(A && pieces.length && A.status('eng', h).ok && A.status('sur', h).ok);
     return { done: { stRed: pieces.length > 0 && pieces.some(moved) && !checks().some(c => c[0] === 'crit'), stAnkS: !!(window.AnkScrew && AnkScrew.done()), stAnkG: !!(window.AnkGuide && AnkGuide.ready()), st7: red.ok && both && !S.crit, stAnkOut: false }, ready: red.ok && both && !S.crit, pend: (red.ok ? 0 : 1) + (A && pieces.length && !A.status('eng', h).ok ? 1 : 0) + (A && pieces.length && !A.status('sur', h).ok ? 1 : 0) };
   }
-  return { on, planned, status, renderChecks, checks, pieces: () => pieces, selected: () => sel, metrics: () => metrics, select: choose, rename, _names: names, separate, splitPiece, splits: () => splits.map(x => ({ a: x.a.slice(), b: x.b.slice() })), labels: LB, unmatched: () => unmatched.slice(), roi: () => Object.assign({}, roi), roiInfo: () => roiInfo, setRoi, building: () => !!buildJob, sdfAt, toWorld, toOwn, moved, setMotion, reset, measure, reducedStl, pieceFiles, reportHTML, packFiles, frameJSON, packReady, approve, approveItem, items, itemOk, stlHashes, build, meta: () => meta, approved: () => red.ok, LIM };
+  return { on, planned, status, renderChecks, checks, pieces: () => pieces, selected: () => sel, metrics: () => metrics, select: choose, rename, _names: names, separate, splitPiece, splits: () => splits.map(x => ({ a: x.a.slice(), b: x.b.slice() })), labels: LB, unmatched: () => unmatched.slice(), roi: () => Object.assign({}, roi), roiInfo: () => roiInfo, setRoi, building: () => !!buildJob, sdfAt, toWorld, toOwn, pieceAt, named, hasDrillAppr: () => !!appr.drill, dropDrillAppr: () => { delete appr.drill; }, moved, setMotion, reset, measure, reducedStl, pieceFiles, reportHTML, packFiles, frameJSON, packReady, approve, approveItem, items, itemOk, stlHashes, build, meta: () => meta, approved: () => red.ok, LIM };
 })();

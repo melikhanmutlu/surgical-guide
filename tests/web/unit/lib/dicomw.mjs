@@ -38,10 +38,10 @@ export function dicom(o) {
   ds.push(E(8, 0x16, 'UI', '1.2.840.10008.5.1.4.1.1.2'), E(8, 0x18, 'UI', o.sop || '1.2.3.4.5'), E(8, 0x60, 'CS', o.modality || 'CT'));
   if (o.thickness != null) ds.push(E(0x18, 0x50, 'DS', String(o.thickness)));
   if (o.kernel != null) ds.push(E(0x18, 0x1210, 'SH', o.kernel));
-  ds.push(E(0x20, 0x0d, 'UI', '1.2.3.9'), E(0x20, 0x0e, 'UI', o.series || '1.2.3.7'), E(0x20, 0x32, 'DS', (o.ipp || [0, 0, 0]).join('\\')), E(0x20, 0x37, 'DS', (o.iop || [1, 0, 0, 0, 1, 0]).join('\\')), E(0x20, 0x52, 'UI', '1.2.3.8'));
+  ds.push(E(0x20, 0x0d, 'UI', '1.2.3.9'), E(0x20, 0x0e, 'UI', o.series ?? '1.2.3.7'), E(0x20, 0x32, 'DS', (o.ipp || [0, 0, 0]).join('\\')), E(0x20, 0x37, 'DS', (o.iop || [1, 0, 0, 0, 1, 0]).join('\\')), E(0x20, 0x52, 'UI', '1.2.3.8'));
   ds.push(E(0x28, 2, 'US', o.spp || 1), E(0x28, 4, 'CS', 'MONOCHROME2'));
   if (o.frames) ds.push(E(0x28, 8, 'IS', String(o.frames)));
-  ds.push(E(0x28, 0x10, 'US', o.rows), E(0x28, 0x11, 'US', o.cols), E(0x28, 0x30, 'DS', (o.ps || [1, 1]).join('\\')), E(0x28, 0x100, 'US', bits), E(0x28, 0x101, 'US', o.stored || bits), E(0x28, 0x102, 'US', (o.stored || bits) - 1), E(0x28, 0x103, 'US', signed ? 1 : 0));
+  ds.push(E(0x28, 0x10, 'US', o.rows), E(0x28, 0x11, 'US', o.cols), ...(o.ps === null ? [] : [E(0x28, 0x30, 'DS', (o.ps || [1, 1]).join('\\'))]), E(0x28, 0x100, 'US', bits), E(0x28, 0x101, 'US', o.stored || bits), E(0x28, 0x102, 'US', (o.stored || bits) - 1), E(0x28, 0x103, 'US', signed ? 1 : 0));
   if (o.icpt != null) ds.push(E(0x28, 0x1052, 'DS', String(o.icpt)));
   if (o.slope != null) ds.push(E(0x28, 0x1053, 'DS', String(o.slope)));
   if (o.encapsulated) ds.push(encap(o.encapsulated));

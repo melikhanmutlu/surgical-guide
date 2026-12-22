@@ -128,7 +128,7 @@ window.Fibula = (function () {
     if (ctl.byUser) St.alertMsg('Yükleme iptal edildi.');
     return true;
   }
-  async function load(kind, files, thrV) {
+  async function load(kind, files, thrV, still) {
     St.busy(true, 'Fibula BT\'si okunuyor…'); await St.sleep();
     let vol, source, label;
     // a DICOM / zip read can be cancelled; a newer fibula load replaces it. The fibula has its own controller: the
@@ -142,6 +142,7 @@ window.Fibula = (function () {
       if (loadCtl === ctl) loadCtl = null;
       St.busy(false); msg('Fibula BT\'si açılamadı: ' + e.message); return false;
     }
+    if (still && !still()) { St.busy(false); return false; }
     return analyze({ vol, source, label }, thrV == null ? thrWanted() : thrV);
   }
   // the bone threshold of the leg CT (plan 1.1): its own control, 250 HU by default; a plan stores it only when it
@@ -995,7 +996,10 @@ window.Fibula = (function () {
       fscSeen = { pk, fk: JSON.stringify(plan().fsc || null) };
     } else fscSeen = last ? { pk: JSON.stringify([F.c.uid, slotPlanes(last).map(p => [p.pSlot.toArray(), p.N.toArray(), p.w].flat().map(x => Math.round(x * 100)))]), fk: 'null' } : null;
     const ctx = guideCtx(last); S.fib.guideFail = !ctx; if (!ctx) { dropGuide(); guideStale = false; renderStep(); St.updatePanels(); return; }
-    const key = JSON.stringify([ctx.g, ctx.pls.map(p => [p.p.toArray(), (p.pSlot || p.p).toArray(), p.N.toArray(), p.w].flat().map(x => Math.round(x * 100))), ctx.scs.map(s => s.entry && s.entry.toArray().map(x => Math.round(x * 100)))]);
+    // all the guide and its production STL are made of: the bone, the frame, the slots and the whole screws (Denetim 9
+    // B4, B5: a changed drill diameter kept the old STL as current, and an undo kept the guide of the undone plan)
+    const r2 = v => v && v.toArray().map(x => Math.round(x * 100)), r4 = v => v && v.toArray().map(x => Math.round(x * 1e4));
+    const key = JSON.stringify([F.source && F.source.fp, F.c.uid, F.thr, r2(ctx.P), r4(ctx.u), r4(ctx.v), r4(ctx.n), ctx.g, ctx.pls.map(p => [r2(p.p), r2(p.pSlot || p.p), r4(p.N), p.w]), ctx.scs.map(s => [r2(s.entry), r4(s.dir), s.sc])]);
     // (the approve button was greyed while the rebuild was due: render the step again, or it stays greyed)
     if (key === guideKey && S.fib.guide) { guideStale = false; renderStep(); St.updatePanels(); pairView(); return; }
     building = true; const fib0 = S.fib;
@@ -1111,6 +1115,7 @@ window.Fibula = (function () {
       }
       // a hand-set screw is moved clear of the slots by the fix; the automatic ones already keep as far as the bone allows
       const clr = P0.fsc ? [['fibScrewClear', 'Vidayı yuvadan uzaklaştır']] : undefined;
+      guideScrews(c).forEach((sc, i) => { const t = St.sleeveWall(sc), m = St.SLEEVE_WALL_MIN; if (t < m - 1e-6) out.push(['crit', 'Kritik', xl(`Fibula vidası ${i + 1} kovanının duvarı ${fmt(t, 1)} mm (en az ${fmt(m, 1)} mm); baskıda ya da delerken kırılır. Kovan dış çapını büyütün.`), 'fib']); });
       R.screwInfo.forEach((si, i) => {
         if (!si.ok) out.push(['crit', 'Kritik', si.noBody ? xl(`Fibula vidası ${i + 1} altında guide gövdesi yok; kovan boşlukta kalırdı.`) + ' ' + xl('Vidayı kaydırın ya da sarmayı artırın.') : xl(`Fibula vidası ${i + 1} kemiğe ulaşmıyor.`) + ' ' + xl('Vidayı kemiğin üstüne kaydırın.')]);
         else if (si.crossesPlane) out.push(['crit', 'Kritik', xl(`Fibula vidası ${i + 1} matkap yolu kesi yuvasıyla kesişiyor.`) + ' ' + xl('Vidayı yuvadan uzaklaştırın.'), 'fib', clr]);
@@ -1267,9 +1272,12 @@ window.Fibula = (function () {
   }
 
   // ---------- plan persistence ----------
-  async function start(kind, files) {
-    if (!(await load(kind, files))) return;
-    await St.sleep(); setCandidate(0);
+  // still(): whether the case this fibula was asked for is still the open one (Studio.samplePair)
+  async function start(kind, files, still) {
+    if (!(await load(kind, files, null, still))) return;
+    await St.sleep();
+    if (still && !still()) { if (!S.fib) unload(); return; }
+    setCandidate(0);
     const P0 = defaultPlan(); P0.source = Object.assign({}, F.source); P0.cand = F.c.centroid.map(x => Math.round(x * 10) / 10);
     S.fib = { plan: P0, guide: null };
     overSample = !S.source || S.source.type === 'sample';
@@ -1318,17 +1326,33 @@ window.Fibula = (function () {
     return Object.keys(o).length ? o : null;
   }
   async function apply(p) {
-    if (!p) { if (S.fib) unload(); return; }
+    pending = null; if (!p) { if (S.fib) unload(); return; }
     const sn = sanitize(p); p = sn.plan; if (sn.warn.length) setTimeout(() => St.alertMsg(sn.warn.join(' ')), 0);
     if (!F || !F.source || F.source.fp !== p.source.fp) {
       if (p.source && p.source.type === 'sample') { if (!(await load(p.source.name === 'leg_ct' ? 'sample_ct' : 'sample', null, p.thr || THR))) return; }
-      else { pending = p; msg(`${xl('Bu planın fibula serisi')} "${p.source ? p.source.name : '?'}". ${xl('Fibula planını açmak için aynı seriyi ilk adımda yükleyin.')}`); if (window.UI) UI.openStep('st1'); return; }
+      // (waiting: planOf keeps this plan and the package stays locked until its leg CT is loaded, Denetim 9 B9; a fibula
+      // of another case still on screen goes)
+      else { if (S.fib) unload(); pending = p; msg(`${xl('Bu planın fibula serisi')} "${p.source ? p.source.name : '?'}". ${xl('Fibula planını açmak için aynı seriyi ilk adımda yükleyin.')}`); if (window.UI) UI.openStep('st1'); return; }
       F.c = null;
     } else if ((p.thr || THR) !== F.thr) { if (!(await analyze(F, p.thr || THR))) return; F.c = null; }
-    if (p.legSplit && !F.split && Array.isArray(p.legSplit.f) && Array.isArray(p.legSplit.t)) { const c = splitLeg(V(...p.legSplit.f), V(...p.legSplit.t)); if (c) F.cands.push(c); }
+    // the bones as this plan has them: a split of another state of the plan is taken back by labelling the scan again
+    const cutKey = q => (q && Array.isArray(q.f) && Array.isArray(q.t) ? JSON.stringify([q.f, q.t]) : '');
+    if (F.split && (F.splitKey || '') !== cutKey(p.legSplit)) { if (!(await analyze(F, F.thr))) return; F.c = null; }
+    if (p.legSplit && !F.split && Array.isArray(p.legSplit.f) && Array.isArray(p.legSplit.t)) { const c = splitLeg(V(...p.legSplit.f), V(...p.legSplit.t)); if (c) { F.cands.push(c); F.splitKey = cutKey(p.legSplit); } }
     let best = 0, bd = Infinity; F.cands.forEach((c, i) => { const d = c.C.distanceTo(V(...(p.cand || [0, 0, 0]))); if (d < bd) { bd = d; best = i; } });
+    // a bone picked in the model is not among the automatic candidates: found again by its centre, never replaced by
+    // the nearest candidate without a word (Denetim 9 B8: both approvals stayed valid on another bone). Same scan and
+    // threshold give the same centre; CAND_TOL is a technical tolerance.
+    if (Array.isArray(p.cand) && p.cand.length === 3 && p.cand.every(Number.isFinite) && bd > CAND_TOL) {
+      const c = boneAtCentre(V(...p.cand));
+      if (c) { F.cands.push(c); best = F.cands.length - 1; F.c = null; }
+      else {
+        p.cand = F.cands[best].C.toArray().map(x => Math.round(x * 10) / 10); delete p.ok; delete p.sig;
+        setTimeout(() => St.alertMsg(xl('Planda seçilen fibula bu bacak BT\'sinde bulunamadı; en yakın aday kullanıldı ve fibula onayı kaldırıldı. Fibulayı kontrol edin.')), 0);
+      }
+    }
     if (!F.c || F.c.i !== best || (!F.cands[best].tibia && p.side && F.c.FA[1].x * (p.side === 'L' ? 1 : -1) < 0)) setCandidate(best, p.side);
-    $('fibCand').value = best;
+    candOptions(); $('fibCand').value = best;
     // (a reopened plan with a mandible guide keeps the view it opens in: the pair is shown side by side only once per plan)
     S.fib = { plan: St.clone(p), guide: S.fib && S.fib.plan && F.c ? S.fib.guide : null, paired: !!S.guideOn || !!(S.fib && S.fib.paired) };
     // a stored plan keeps its segment count and cuts as saved; an automatic count is chosen again only when the defect changes
@@ -1389,9 +1413,10 @@ window.Fibula = (function () {
   }
   async function production(signal, onProgress) {
     if (!active() || !S.fib.guide || guideStale) return;
-    const x = S.fib.guide.ctx;
-    const r = await St.serverGuide({ vol: F.vol, red: F.red, F: F.c.Fm, thr: F.thr, g: x.g, P: x.P, u: x.u, v: x.v, n: x.n, pls: x.pls, scs: x.scs, wrapProfile: S.fib.guide.result.wrapProfile, seatDir: S.fib.guide.result.seatDir }, signal, onProgress);
-    S.fib.prod = Object.assign(r, { key: S.fib.guide.key, sha256: St.sha256Bytes ? await St.sha256Bytes(r.stl) : null });
+    const G0 = S.fib.guide, x = G0.ctx;   // (the guide asked for: an edit made while the server works makes another one)
+    const r = await St.serverGuide({ vol: F.vol, red: F.red, F: F.c.Fm, thr: F.thr, g: x.g, P: x.P, u: x.u, v: x.v, n: x.n, pls: x.pls, scs: x.scs, wrapProfile: G0.result.wrapProfile, seatDir: G0.result.seatDir }, signal, onProgress);
+    if (!S.fib) return;
+    S.fib.prod = Object.assign(r, { key: G0.key, sha256: St.sha256Bytes ? await St.sha256Bytes(r.stl) : null });
     $('prodMsg').textContent += ' ' + xl(`Fibula guide'ı: ${r.watertight ? 'su geçirmez' : 'SU GEÇİRMEZ DEĞİL'}, ${r.bodies} parça${r.bodies > 1 ? ' (BİRDEN FAZLA PARÇA)' : ''}.`);
     const why = St.prodWhy ? St.prodWhy(r) : ''; if (why) $('prodMsg').textContent += ' ' + why;   // (the server's reasons not to print it, P5/P6/E3)
   }
@@ -1467,9 +1492,27 @@ window.Fibula = (function () {
     }
     return votes.size ? [...votes.entries()].sort((a, b) => b[1] - a[1])[0][0] : 0;
   }
+  const CAND_TOL = 2;   // mm
+  function candOptions() {
+    $('fibCand').innerHTML = F.cands.map((x, k) => `<option value="${k}" title="Taraf tahminidir">${x.picked ? 'Seçilen' : 'Aday ' + (k + 1)} · ${fmt(x.len, 0)} mm · Ø${fmt(2 * x.rad, 0)} · ${x.C.x > 0 ? 'sol' : 'sağ'}</option>`).join('');
+  }
+  // the tibia beside a bone picked in the model: that of the nearest candidate which has one (another bone than this)
+  function tibiaBeside(c) {
+    const o = F.cands.filter(x => x.tibia && x.tibia.label !== c.label && x.label !== c.label).sort((a, b) => a.C.distanceTo(c.C) - b.C.distanceTo(c.C))[0]; return o ? o.tibia : null;
+  }
+  // the labelled bone whose centre lies within CAND_TOL of q, as a picked candidate; null without one
+  function boneAtCentre(q) {
+    const { nx, ny, nz } = F.red, L = F.labels; let mx = 0; for (let v = 0; v < L.length; v++) if (L[v] > mx) mx = L[v];
+    const a = new Float64Array(4 * (mx + 1));
+    for (let k = 0, v = 0; k < nz; k++) for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++, v++) { const l = L[v]; if (l > 0) { a[4 * l] += i; a[4 * l + 1] += j; a[4 * l + 2] += k; a[4 * l + 3]++; } }
+    let hit = 0, bd = CAND_TOL;
+    for (let l = 1; l <= mx; l++) { const n = a[4 * l + 3]; if (n < 100) continue; const d = V(...G.worldOf(F.red, a[4 * l] / n, a[4 * l + 1] / n, a[4 * l + 2] / n)).distanceTo(q); if (d <= bd) { bd = d; hit = l; } }
+    if (!hit) return null;
+    const c = boneStats(F.red, L, [{ label: hit }])[0]; c.picked = true; c.tibia = tibiaBeside(c); return c;
+  }
   function useCandidate(c, extra) {
     let i = F.cands.indexOf(c); if (i < 0) { F.cands.push(c); i = F.cands.length - 1; }
-    $('fibCand').innerHTML = F.cands.map((x, k) => `<option value="${k}" title="Taraf tahminidir">${x.picked ? 'Seçilen' : 'Aday ' + (k + 1)} · ${fmt(x.len, 0)} mm · Ø${fmt(2 * x.rad, 0)} · ${x.C.x > 0 ? 'sol' : 'sağ'}</option>`).join('');
+    candOptions();
     setCandidate(i, planSide()); $('fibCand').value = i;
     if (active()) { const P0 = plan(); P0.cand = F.c.centroid.map(x => Math.round(x * 10) / 10); Object.assign(P0, extra || {}); guideKey = ''; edited(false, true); setView(view); }
   }
@@ -1478,13 +1521,14 @@ window.Fibula = (function () {
     if (fsel.mode === 'pick') {
       endMode();
       let c = F.cands.find(x => x.label === l);
-      if (!c) { c = boneStats(F.red, F.labels, [{ label: l }])[0]; c.picked = true; c.tibia = (F.c && F.cands[F.c.i] && F.cands[F.c.i].tibia && F.cands[F.c.i].tibia.label !== l) ? F.cands[F.c.i].tibia : null; }
+      if (!c) { c = boneStats(F.red, F.labels, [{ label: l }])[0]; c.picked = true; c.tibia = tibiaBeside(c); }
       useCandidate(c); note(xl(`Fibula olarak seçildi (${fmt(c.len, 0)} mm, Ø${fmt(2 * c.rad, 0)} mm).`)); return;
     }
     if (!fsel.first) { fsel.first = q.clone(); fsel.firstL = l; marker(q, 0x46c98b); note('Şimdi aynı parçada tibiaya tıklayın.'); badge('Şimdi aynı parçada tibiaya tıklayın.'); return; }
     const pf = fsel.first, lf = fsel.firstL; endMode();
     if (l !== lf) { note('İki tıklama aynı (birleşik) kemik parçasında olmalı. Ayrı parçalarsa "Fibulayı modelde seç"i kullanın.'); return; }
     const out = splitLeg(pf, q); if (!out) { note(xl('Ayrılamadı; tıklamaları kemik gövdesinin ortasına yakın yapın.')); return; }
+    F.splitKey = JSON.stringify([pf, q].map(w => w.toArray().map(x => Math.round(x * 10) / 10)));
     useCandidate(out, { legSplit: { f: pf.toArray().map(x => Math.round(x * 10) / 10), t: q.toArray().map(x => Math.round(x * 10) / 10) } });
     note('Fibula tibiadan ayrıldı.');
   }
@@ -1612,6 +1656,7 @@ window.Fibula = (function () {
   bus.addEventListener('livePlanes', livePlanes);
   $('fibMirror').addEventListener('change', e => { if (!active()) return; plan().mirror = e.target.checked ? 1 : 0; guideKey = ''; edited(false, true); });
   bus.addEventListener('volume', e => {
+    if (!(e.detail && e.detail.restoring)) pending = null;   // (a fibula waiting for its CT belongs to the case that was open)
     if ((e.detail && e.detail.restoring) || !S.fib) return;
     if (overSample && F && F.c && S.source && S.source.type !== 'sample' && !(window.CaseType && CaseType.get() === 'ankle')) {
       overSample = false; clearTimeout(guideTimer); guideTimer = null; guideStale = false; dropGuide();
@@ -1671,6 +1716,6 @@ window.Fibula = (function () {
     if (!((P0.boss || 0) > wl) || P0.boss < b0) P0.boss = b0;
     edited(false);
   };
-  return { start, pending: () => !!(active() && guideStale), setActive, activePane: () => activePane, summary: () => (active() ? summary() : null), view: () => view, active, approved, checks, apply, exportFiles, reportHTML, guideReport, production, setView, state: () => ({ F, last, view }),
+  return { start, waiting: () => (pending && !S.fib ? St.clone(pending) : null), pending: () => !!(active() && guideStale), setActive, activePane: () => activePane, summary: () => (active() ? summary() : null), view: () => view, active, approved, checks, apply, exportFiles, reportHTML, guideReport, production, setView, state: () => ({ F, last, view }),
     graftBone, fibBone: q => (F && F.c ? fibBone(q) : false), guideInfo, guideEdited, clearFsc: () => (active() && last ? clearFsc(last) : null), fscSlotGap: (f, i) => (active() && last ? fscSlotGap(last, f || guideScrews(last)[i], slotPlanes(last), guideBody(last)) : null), plan: () => (active() ? plan() : null), rules, RULES, legSide: () => (F && F.c ? legSide() : null), building: () => building, segmentChoice, shortAlternative, MIRROR_GAP, lensOk, choice: () => (S.fib && S.fib.choice) || null, defect, MIN_LEN, MAX_N, DEV_WARN, DEV_ERR, SEG_ERR, STUMP_MIN, DEV_TIE, slotOf: () => (active() ? slotOf(plan()) : null) };
 })();

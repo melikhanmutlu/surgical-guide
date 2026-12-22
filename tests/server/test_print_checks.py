@@ -84,6 +84,41 @@ class PrintChecks(unittest.TestCase):
         pc = Y.print_checks(g, self.grid(), None, self.r)
         self.assertGreater(pc["thin_patch_mm3"], Y.PRINT_THIN_PATCH_MM3, pc)
 
+    def sheet(self, t, tilt, r, shift):
+        """8 x 8 mm sheet, t mm thick, turned by tilt degrees, moved shift cells against the grid."""
+        n = int(12 / r)
+        c = (np.arange(n) - n / 2) * r
+        X, W, Z = np.meshgrid(c, c, c, indexing="ij")
+        a = np.radians(tilt)
+        return (np.abs(Z * np.cos(a) - X * np.sin(a) - shift * r) <= t / 2) & (np.abs(X * np.cos(a) + Z * np.sin(a)) < 4) & (np.abs(W) < 4)
+
+    def test_walls_of_one_or_two_cells_are_caught(self):
+        # Denetim 9: such a wall has no core cell, so 0.2-0.5 mm sheets passed as printable
+        for tilt in (0, 20, 45):
+            for shift in (0.01, 0.51):
+                for t in (0.2, 0.4, 0.5, 0.8):
+                    g = self.sheet(t, tilt, 0.2, shift)
+                    pc = Y.print_checks(g, np.zeros_like(g), None, 0.2)
+                    self.assertGreater(pc["thin_patch_mm3"], Y.PRINT_THIN_PATCH_MM3, (t, tilt, shift, pc))
+                g = self.sheet(1.2, tilt, 0.2, shift)
+                self.assertLessEqual(Y.print_checks(g, np.zeros_like(g), None, 0.2)["thin_patch_mm3"], Y.PRINT_THIN_PATCH_MM3, (tilt, shift))
+
+    def test_a_small_tongue_is_reported_apart(self):
+        # 0.6 x 2 x 3 mm tongue on a thick block: no wall, but not silent either (the reply's issue does not block)
+        g = self.grid()
+        g[10:40, 10:40, 20:40] = True
+        g[40:50, 20:35, 28:31] = True
+        pc = Y.print_checks(g, self.grid(), None, self.r)
+        self.assertLessEqual(pc["thin_patch_mm3"], Y.PRINT_THIN_PATCH_MM3, pc)
+        self.assertGreater(pc["thin_edge_mm3"], 1.0, pc)
+
+    def test_a_sharp_edge_is_no_wall(self):
+        c = (np.arange(60) - 30) * 0.2
+        X, W, Z = np.meshgrid(c, c, c, indexing="ij")
+        for ang in (90, 60, 45):
+            g = (np.abs(Z) < np.tan(np.radians(ang / 2)) * (X + 5)) & (X < 4) & (np.abs(W) < 5)
+            self.assertLessEqual(Y.print_checks(g, np.zeros_like(g), None, 0.2)["thin_patch_mm3"], Y.PRINT_THIN_PATCH_MM3, ang)
+
     def test_thick_block_edges_are_not_thin_walls(self):
         g = self.grid()
         g[10:50, 10:50, 20:40] = True                  # 8 x 8 x 4 mm block: only its edges lose voxels to the ball
@@ -107,7 +142,7 @@ class PrintChecks(unittest.TestCase):
 
     def test_reply_carries_the_checks(self):
         out = Y.build_guide(sloped_request(True))
-        self.assertEqual(set(out["print_checks"]), {"thin_wall_mm3", "thin_patch_mm3", "bone_overlap_mm3", "undercut_mm3", "min_wall_mm"})
+        self.assertEqual(set(out["print_checks"]), {"thin_wall_mm3", "thin_patch_mm3", "thin_edge_mm3", "bone_overlap_mm3", "undercut_mm3", "min_wall_mm"})
         self.assertFalse([i for i in out["issues"] if i["code"] in ("thin_wall", "bone_overlap", "undercut")])
 
 

@@ -148,6 +148,36 @@
   new ResizeObserver(resize).observe(stage);
   const mat = (color, extra = {}) => new THREE.MeshStandardMaterial(Object.assign({ color, roughness: 0.72, metalness: 0, side: THREE.DoubleSide }, extra));
 
+  // ---------- fast picking ----------
+  // A ray over a large mesh tests only the runs of RUN triangles whose box it meets, then three.js does the exact test on
+  // those runs (same hits as a full pass). The brush ring, painting and the 3D drags pick on every pointer move: the bone
+  // and the soft tissue layers of the real CT sample (1.2 M triangles) took 73 ms a move (Denetim 9).
+  const RUN = 256, runBoxes = new WeakMap(), rayL = new THREE.Ray(), invL = new THREE.Matrix4();
+  function boxesOf(g) {
+    const P = g.attributes.position, I = g.index, key = [P.version, I.version, I.count].join(), had = runBoxes.get(g); if (had && had.key === key && had.P === P && had.I === I) return had;
+    const a = P.array, ix = I.array, n = Math.ceil(I.count / (3 * RUN)), B = new Float32Array(6 * n);
+    for (let r = 0; r < n; r++) {
+      let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+      for (let t = r * 3 * RUN, e = Math.min(I.count, t + 3 * RUN); t < e; t++) { const v = 3 * ix[t], x = a[v], y = a[v + 1], z = a[v + 2]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; if (z < z0) z0 = z; if (z > z1) z1 = z; }
+      B.set([x0, y0, z0, x1, y1, z1], 6 * r);
+    }
+    const out = { key, P, I, B, n }; runBoxes.set(g, out); return out;
+  }
+  const rayMesh = THREE.Mesh.prototype.raycast;
+  THREE.Mesh.prototype.raycast = function (rc, hits) {
+    const g = this.geometry, I = g && g.index, d = g && g.drawRange;
+    if (!I || I.count < 60000 || !g.attributes.position.array || g.groups.length || d.start !== 0 || d.count !== Infinity) return rayMesh.call(this, rc, hits);
+    const { B, n } = boxesOf(g); rayL.copy(rc.ray).applyMatrix4(invL.copy(this.matrixWorld).invert());
+    const o = rayL.origin, q = rayL.direction, eps = 1e-3, met = r => {
+      let lo = 0, hi = Infinity;
+      for (let a = 0; a < 3; a++) { const p = a === 0 ? o.x : a === 1 ? o.y : o.z, v = a === 0 ? q.x : a === 1 ? q.y : q.z, b0 = B[6 * r + a] - eps, b1 = B[6 * r + a + 3] + eps;
+        if (Math.abs(v) < 1e-12) { if (p < b0 || p > b1) return false; continue; }
+        const s0 = (b0 - p) / v, s1 = (b1 - p) / v; lo = Math.max(lo, Math.min(s0, s1)); hi = Math.min(hi, Math.max(s0, s1)); if (lo > hi) return false; }
+      return true; };
+    try { for (let r = 0; r < n; r++) { if (!met(r)) continue; let e = r + 1; while (e < n && met(e)) e++; g.setDrawRange(r * 3 * RUN, (e - r) * 3 * RUN); rayMesh.call(this, rc, hits); r = e; } }
+    finally { g.setDrawRange(0, Infinity); }
+  };
+
   // scene parts (each can be shown, hidden, isolated, exploded)
   const parts = {};
   const partNames = {};   // user names of the layer list rows (renamePart below)
@@ -421,7 +451,7 @@
       // others stay one click away in step 1 (Seri)
       const want = S.pendingPlan && S.pendingPlan.source && S.pendingPlan.source.fp;
       let hit = null;
-      if (want) for (const g of groups) { const d = g[0].ds; if (await sha256(`${g[0].series}|${d.uint16('x00280011')}x${d.uint16('x00280010')}x${g.length}`) === want) { hit = g; break; } }
+      if (want) for (const g of groups) { if (await sha256(seriesKey(g)) === want) { hit = g; break; } }
       // among the real series, a bone-kernel reconstruction (the one a guide is designed on) of about the same coverage
       // is preferred to a soft-tissue / standard one (D4)
       const real = groups.filter(g => !seriesInfo(g).warn), most = real.length ? real[0].length : 0;
@@ -455,11 +485,18 @@
     ser = ser.filter((s, i) => !i || Math.abs(V(...s.ipp).dot(nrm) - V(...ser[i - 1].ipp).dot(nrm)) > 0.01);
     if (ser.length < nIn) alertMsg(`${nIn - ser.length} kesit aynı konumda tekrarlandığı için atlandı.`);
     const ds0 = ser[0].ds, rows = ds0.uint16('x00280010'), cols = ds0.uint16('x00280011');
-    const ps = (ds0.string('x00280030') || '1\\1').split('\\').map(Number);
+    // without a pixel spacing the bone has no size: it was read as 1 mm and the guide came out 2-3 times too large (Denetim 9)
+    const ps = (ds0.string('x00280030') || '').split('\\').map(Number);
+    if (ps.length !== 2 || !ps.every(x => x > 0 && Number.isFinite(x))) return { error: 'Seride piksel aralığı (Pixel Spacing) yok ya da geçersiz: kemiğin gerçek boyu bilinemez, guide tasarlanamaz. BT cihazından alınan özgün DICOM dosyalarını yükleyin.' };
     const gaps = ser.slice(1).map((s, i) => Math.abs(V(...s.ipp).dot(nrm) - V(...ser[i].ipp).dot(nrm))).sort((a, b) => a - b);
-    const dz = gaps.length ? gaps[gaps.length >> 1] : (parseFloat(ds0.string('x00180050')) || 1);
+    // the grid has one slice step, so the last slice must land where it was scanned: the mean step, unless the median
+    // gives the same place (or slices are missing, a critical check of its own). The median alone put positions written
+    // with two decimals (0.625 -> 0.63) 0.9 mm off over 100 mm (Denetim 9)
+    const med = gaps.length ? gaps[gaps.length >> 1] : (parseFloat(ds0.string('x00180050')) || 1), sumGap = gaps.reduce((a, b) => a + b, 0);
+    const even = gaps.length && !gaps.some(g => Math.abs(g - med) > 0.1), dz = even && Math.abs(sumGap - med * gaps.length) > 0.01 ? sumGap / gaps.length : med;
     if (!(dz > 0)) return { error: 'Kesit aralığı hesaplanamadı (kesit konumları eksik ya da aynı).' };
     const pos = ser.map(s => V(...s.ipp).dot(nrm)), dzList = pos.slice(1).map((p, i) => p - pos[i]);
+    const posDev = even ? Math.max(0, ...pos.map((p, i) => Math.abs(p - pos[0] - i * dz))) : 0;   // farthest a slice lies from its place in the grid
     const span = V(...ser.at(-1).ipp).sub(V(...ser[0].ipp));
     // every slice against the first (plan B4): its orientation, its size and pixel spacing, and its position off the
     // line through the first and last slice (a slice shifted in plane or turned: the volume would be sheared there)
@@ -473,14 +510,14 @@
       const w = V(...s.ipp).sub(q0), off = w.sub(sd.clone().multiplyScalar(w.dot(sd))).length();
       sliceChk.drift = Math.max(sliceChk.drift, off); if (off > 0.5 * Math.min(ps[0], ps[1])) sliceChk.driftBad++;
     });
-    const meta = { dzList, slices: sliceChk, modality: (ds0.string('x00080060') || '').trim(), series: Object.keys(bySeries).length, picked: groups.length > 1,
+    const meta = { dzList, posDev, step: dz, pixel: Math.max(ps[0], ps[1]), shear: ser.length > 1 ? Math.sqrt(Math.max(0, span.lengthSq() - span.dot(nrm) ** 2)) : 0, slices: sliceChk, modality: (ds0.string('x00080060') || '').trim(), series: Object.keys(bySeries).length, picked: groups.length > 1,
       thickness: parseFloat(ds0.string('x00180050')) || null, kernel: (ds0.string('x00181210') || '').trim(),
       tilt: ser.length > 1 ? THREE.MathUtils.radToDeg(span.angleTo(nrm)) : 0, bits: ds0.uint16('x00280101') || 16,
       ts: (ds0.string('x00020010') || '1.2.840.10008.1.2.1').replace(/\0/g, '').trim(),
       // dates for the CT age check; UIDs so a DICOM SEG can reference this series (no patient name or ID is kept)
       studyDate: dstr(ds0, 'x00080020'), seriesDate: dstr(ds0, 'x00080021'), acqDate: dstr(ds0, 'x00080022'),
       uids: { study: dstr(ds0, 'x0020000d'), series: dstr(ds0, 'x0020000e'), frame: dstr(ds0, 'x00200052'), sopClass: dstr(ds0, 'x00080016'), sops: ser.map(s => s.sop) } };
-    const fp = await sha256(`${ser[0].series}|${cols}x${rows}x${ser.length}`);
+    const fp = await sha256(seriesKey(ser));
     const source = { type: 'dicom', name: (ds0.string('x0008103e') || 'DICOM').trim(), fp, slices: ser.length };
     const hu = new Int16Array(rows * cols * ser.length), ts0 = (ds0.string('x00020010') || '1.2.840.10008.1.2.1').replace(/\0/g, '').trim();
     const what = window.DicomCodecs && !/^1\.2\.840\.10008\.1\.2(\.1|\.2|\.1\.99)?$/.test(ts0) ? `${DicomCodecs.name(ts0)} açılıyor` : 'Kesitler hazırlanıyor';
@@ -502,8 +539,31 @@
       for (let i = 0; i < rows * cols; i++) hu[k * rows * cols + i] = Math.max(-1024, Math.min(32000, px[i] * slope + icpt));
       await prog(p0 + dw * (k + 1) / ser.length, `${what} (${k + 1} / ${ser.length})…`);
     }
-    return { cur, source, vol: { hu, nx: cols, ny: rows, nz: ser.length, sp: [ps[1], ps[0], dz], origin: ser[0].ipp,
-      axes: [[r.x, r.y, r.z], [c.x, c.y, c.z], [nrm.x, nrm.y, nrm.z]], meta }, label: `${zipName || ((ser[0].path || '').includes('/') ? ser[0].path.split('/')[0] : 'DICOM')}${groups.length > 1 && source.name ? ' · ' + source.name : ''} · ${xl(`${ser.length} kesit`)}${skipped ? xl(`, ${skipped} dosya atlandı`) : ''}` };
+    return { cur, source, vol: patientAxes({ hu, nx: cols, ny: rows, nz: ser.length, sp: [ps[1], ps[0], dz], origin: ser[0].ipp,
+      axes: [[r.x, r.y, r.z], [c.x, c.y, c.z], [nrm.x, nrm.y, nrm.z]], meta }), label: `${zipName || ((ser[0].path || '').includes('/') ? ser[0].path.split('/')[0] : 'DICOM')}${groups.length > 1 && source.name ? ' · ' + source.name : ''} · ${xl(`${ser.length} kesit`)}${skipped ? xl(`, ${skipped} dosya atlandı`) : ''}` };
+  }
+  // what a plan recognises its series by. A file set without a Series Instance UID is told apart by its images: with an
+  // empty UID any two series of the same size had the same key, and one patient's plan could open on another's CT (Denetim 9)
+  function seriesKey(g) {
+    const d = g[0].ds, a = g.map(s => s.sop || s.ipp.join()).sort();
+    return `${g[0].series || `-|${dstr(d, 'x0020000d')}|${a[0]}|${a.at(-1)}`}|${d.uint16('x00280011')}x${d.uint16('x00280010')}x${g.length}`;
+  }
+  // The volume with its grid along the patient: i to the left, j to the back, k up (LPS), by swapping and turning whole
+  // axes (no resampling, every voxel keeps its place in space). The slice views' letters, the report pictures and the
+  // jaw / condyle searches all read the grid that way, so a prone or feet-first series showed R and L exchanged and a
+  // coronal reformat was split front to back (Denetim 9). An ordinary supine axial series comes back untouched.
+  function patientAxes(vol) {
+    const A = vol.axes, dot = (t, d) => Math.abs(A[d][t]); let best = null, bs = -1;
+    for (const p of [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]) { const w = dot(0, p[0]) + dot(1, p[1]) + dot(2, p[2]); if (w > bs + 1e-6) { bs = w; best = p; } }
+    const flip = best.map((d, t) => A[d][t] < 0); if (best.every((d, t) => d === t) && !flip.some(Boolean)) return vol;
+    const n0 = [vol.nx, vol.ny, vol.nz], st0 = [1, vol.nx, vol.nx * vol.ny], n = best.map(d => n0[d]), hu = new vol.hu.constructor(vol.hu.length);
+    const step = best.map((d, t) => (flip[t] ? -st0[d] : st0[d])), off = best.reduce((s, d, t) => s + (flip[t] ? (n0[d] - 1) * st0[d] : 0), 0);
+    let o = 0; for (let k = 0; k < n[2]; k++) for (let j = 0; j < n[1]; j++) for (let i = 0, q = off + k * step[2] + j * step[1]; i < n[0]; i++, q += step[0]) hu[o++] = vol.hu[q];
+    const org = vol.origin.slice(); best.forEach((d, t) => { if (flip[t]) for (let a = 0; a < 3; a++) org[a] += A[d][a] * (n0[d] - 1) * vol.sp[d]; });
+    // (source images by slice, for the DICOM SEG: turned with the slices, dropped when the slices are no longer the source's)
+    const u = vol.meta && vol.meta.uids, sops = u && u.sops ? (best[2] === 2 ? (flip[2] ? u.sops.slice().reverse() : u.sops) : []) : null;
+    const meta = Object.assign({}, vol.meta, { regrid: best[2] === 2 ? 'turned' : 'reformat' }, u ? { uids: Object.assign({}, u, { sops }) } : {});
+    return Object.assign({}, vol, { hu, nx: n[0], ny: n[1], nz: n[2], sp: best.map(d => vol.sp[d]), origin: org, axes: best.map((d, t) => A[d].map(x => (flip[t] ? -x : x))), meta });
   }
   const dstr = (ds, tag) => (ds.string(tag) || '').replace(/\0/g, '').trim();
   const BONE_RX = /bone|kemik|osteo/i;
@@ -583,13 +643,13 @@
 
   // ---------- image quality control (thresholds from published guide workflows; clinical team sets the final values) ----------
   function qualityCheck(vol) {
-    const m = vol.meta || {}, out = [], dz = vol.sp[2], th = m.thickness || dz;
+    const m = vol.meta || {}, out = [], dz = m.step || vol.sp[2], th = m.thickness || dz;
     if (m.modality && m.modality !== 'CT') out.push(['crit', 'Kritik', `${xl('Modalite')} ${m.modality}; ${xl('BT serisi gerekli.')}`]);
     const step = Math.max(dz, th);
     out.push(step <= 1 ? ['ok', 'Uygun', `Kesit kalınlığı ${fmt(th, 2)} mm, aralık ${fmt(dz, 2)} mm (≤ 1 mm).`]
       : step <= 1.5 ? ['warn', 'Uyarı', `Kesit ${fmt(step, 2)} mm; guide için ≤ 1 mm önerilir.`]
       : ['crit', 'Kritik', `Kesit ${fmt(step, 2)} mm; guide tasarımı için çok kalın (≤ 1 mm gerekli).`]);
-    const ps = Math.max(vol.sp[0], vol.sp[1]);
+    const ps = m.pixel || Math.max(vol.sp[0], vol.sp[1]);
     out.push(ps <= 0.8 ? ['ok', 'Uygun', `Piksel aralığı ${fmt(ps, 2)} mm.`] : ['warn', 'Uyarı', `Piksel aralığı ${fmt(ps, 2)} mm; FOV daraltılarak çekim önerilir.`]);
     // each slice against the series (plan B4): orientation, size / pixel spacing, in-plane position, repeats
     const sc = m.slices;
@@ -602,17 +662,22 @@
     if (m.dzList && m.dzList.length > 1) {
       const sorted = m.dzList.slice().sort((a, b) => a - b), med = sorted[sorted.length >> 1];
       const bad = m.dzList.filter(d => Math.abs(d - med) > 0.1).length;
-      out.push(bad ? ['crit', 'Kritik', `${bad} yerde kesit aralığı düzensiz; eksik ya da tekrar eden kesit olabilir.`] : ['ok', 'Uygun', 'Kesit aralığı düzenli, eksik kesit yok.']);
+      // (a slice more than half a step from its place in the evenly spaced grid is drawn nearer to its neighbour's place)
+      const far = !bad && m.posDev > 0.5 * dz;
+      out.push(bad ? ['crit', 'Kritik', `${bad} yerde kesit aralığı düzensiz; eksik ya da tekrar eden kesit olabilir.`]
+        : far ? ['crit', 'Kritik', `Kesit aralığı seri boyunca değişiyor: bazı kesitler hacimde ${fmt(m.posDev, 1)} mm kayık yerleşiyor, kemik boyu yanlış çıkar. Eşit aralıklı tek bir rekonstrüksiyon yükleyin.`] : ['ok', 'Uygun', 'Kesit aralığı düzenli, eksik kesit yok.']);
     }
     if (m.bits && m.bits <= 8) out.push(['crit', 'Kritik', `Görüntü ${m.bits} bit; HU değerleri korunmamış (pencerelenmiş ya da ekran görüntüsü). Ham BT serisi gerekli.`]);
     if (m.ts && /^1\.2\.840\.10008\.1\.2\.4\.(50|51|81|91)$/.test(m.ts) && window.DicomCodecs) out.push(['warn', 'Uyarı', `${DicomCodecs.name(m.ts)}: ${xl('kayıplı sıkıştırma; kemik sınırı birkaç HU kayabilir.')}`]);
     if (m.tilt > 1) out.push(['crit', 'Kritik', `Gantry eğimi ${fmt(m.tilt)}°; hacim eğik örneklenmiş, guide kemiğe oturmayabilir. Eğimsiz (0°) ya da eğimi düzeltilmiş seri kullanın.`]);
+    else if (m.shear > 0.5) out.push(['warn', 'Uyarı', `Gantry eğimi ${fmt(m.tilt, 2)}°: ilk ve son kesit arasında ${fmt(m.shear, 1)} mm yana kayma var, hacim bu kadar eğik örneklenir. Eğimi düzeltilmiş seri önerilir (0,5 mm üstü uyarı, örnek eşik).`]);   // sample threshold, awaiting clinical approval
+    if (m.regrid === 'reformat') out.push(['info', 'Bilgi', 'Seri aksiyel değil (koronal ya da sagittal kesitler); hacim hasta eksenlerine çevrilerek açıldı.']);
     let mn = Infinity, metal = 0, n = 0;
     for (let i = 0; i < vol.hu.length; i += 7) { const v = vol.hu[i]; if (v < mn) mn = v; if (v > CV('metalHu', 2500)) metal++; n++; }
     if (mn > -900) out.push(['warn', 'Uyarı', `En düşük değer ${mn} HU; HU kalibrasyonu (rescale) şüpheli.`]);
     if (metal / n > 1e-4) out.push(['warn', 'Uyarı', xl(`Metal artefaktı olabilir (> ${CV('metalHu', 2500)} HU bölgeler); segmentasyonu kontrol edin.`)]);
     if (m.series > 1) out.push(['info', 'Bilgi', m.picked ? `${m.series} seri bulundu; seçilen seri kullanıldı.` : `${m.series} seri bulundu; en çok kesitli seri kullanıldı.`]);
-    out.push(['info', 'Bilgi', `Kapsam ${fmt(vol.nz * dz, 0)} mm${m.kernel ? `, kernel ${m.kernel}` : ''}.`]);
+    out.push(['info', 'Bilgi', `Kapsam ${fmt(vol.nz * vol.sp[2], 0)} mm${m.kernel ? `, kernel ${m.kernel}` : ''}.`]);
     return out;
   }
   // image quality checks + checks of the chosen planning bone (is it really only a mandible?)
@@ -2871,6 +2936,22 @@
     lmCache = { key, out };
     return out;
   }
+  // sleeve wall around the planned drill (the printed hole is `fit` wider); the least is the server's own wall limit
+  // (yolmed_server.py PRINT_MIN_WALL: sample value, waits for clinical approval). Denetim 9: a sleeve of 0-0.4 mm passed
+  const SLEEVE_WALL_MIN = 1.0, sleeveWall = sc => (sc.D - sc.d) / 2;
+  // how much of each slot wing lies past the body's ends: [{ i, lost }], over 1 mm
+  function wingCuts(R) {
+    if (!R || !R.wings || !S.anchor || S.g.split === 2) return [];
+    const { u, v, n } = frameAxes(), g = S.g, uc = g.uc || 0, vc = g.vc || 0, out = [];
+    R.wings.forEach((w, i) => {
+      const pw = w && R.pls && R.pls[i]; if (!pw) return;
+      const N = pw.N, a = N.dot(u), b = N.dot(v), d = (pw.pSlot || pw.p).clone().sub(S.anchor.p); if (Math.abs(a) < 0.05) return;
+      const e = a * d.dot(u) + b * d.dot(v) + N.dot(n) * d.dot(n);
+      let lost = 0; for (const [end, sg] of [[w[0], -1], [w[1], 1]]) { let k = 0; for (let t = vc + sg * g.W / 2; sg * (end - t) > 0; t += sg * 0.5) if (Math.abs((e - b * t) / a - uc) > g.L / 2) k += 0.5; lost = Math.max(lost, k); }
+      if (lost > 1) out.push({ i, lost });
+    });
+    return out;
+  }
   function renderChecks() {
     const R = S.result, out = [];
     // an ankle case has no mandible guide: its own checks (ankle.js)
@@ -2902,6 +2983,10 @@
         const a = slotPlay(p.w, S.g.blade, depth);
         if (a > SLOT_PLAY_MAX + 1e-6) out.push(['crit', 'Kritik', xl(`Kesi ${i + 1} yuvasında testere ${fmt(a, 1)}° eğilebilir (yuva ${fmt(p.w, 2)} mm, bıçak ${fmt(S.g.blade, 2)} mm, kılavuz derinliği ${fmt(depth, 1)} mm); en çok ${SLOT_PLAY_MAX}° olmalı.`) + ' ' + xl('Yuvayı bıçağa göre daraltın ya da yuva kılavuzunu yükseltin.'), 'p' + i, [['slotFit', 'Yuvayı bıçağa uydur']]]);
       });
+      // a slot wing follows the oblique cut across the bone, but the body ends at L/2 (gkernel.js `outer`): the part past
+      // it is not built and the saw runs there without a guide (Denetim 9)
+      wingCuts(S.result).forEach(w => out.push(['warn', 'Uyarı', xl(`Kesi ${w.i + 1} yuvasının kanadı guide'ın ucunda ${fmt(w.lost, 0)} mm kısa kalıyor; testere orada kılavuzsuz ilerler. Guide'ı uzatın.`), 'p' + w.i]));
+      S.screws.forEach((sc, i) => { const t = sc ? sleeveWall(sc) : 9; if (t < SLEEVE_WALL_MIN - 1e-6) out.push(['crit', 'Kritik', xl(`Vida ${i + 1} kovanının duvarı ${fmt(t, 1)} mm (en az ${fmt(SLEEVE_WALL_MIN, 1)} mm); baskıda ya da delerken kırılır. Kovan dış çapını büyütün.`), 's' + i]); });
       // the bone of the production STL (plan 1.2): a threshold segmentation gives the CT at full resolution; an AI or
       // hand mask has only the 0.8 mm working grid, so the guide's contact surface follows its steps
       if (S.mask && segThr() == null) out.push(['info', 'Bilgi', xl('Kemik modeli eşikle değil yapay zekâ ya da elle maskeyle çıkarıldı: üretim guide\'ının kemiğe oturan yüzeyi 0,8 mm ızgaradan gelir (eşik segmentasyonunda BT\'nin tam çözünürlüğü kullanılır).'), 'guide']);
@@ -3137,6 +3222,8 @@
         : ['crit', 'Kritik', pre + `Bir vida (köprü bağlantısı ya da fibula vidası) üretim STL'inde yok: sunucu ona kovan ve delik açamadı. Guide'ı değiştirip üretim STL'ini yeniden alın.`, pre ? 'fib' : 'guide']));
       if (x.issues.some(i => i.code === 'not_manifold') && x.watertight !== false) out.push(['crit', 'Kritik', pre + `Sunucu üretim STL'inin ağını kapalı bulmadı (manifold dışı kenar); bu dosya basılamaz. Üretim STL'ini yeniden alın.`, pre ? 'fib' : 'guide']);
       printIssues(x).forEach(pi => out.push(['crit', 'Kritik', pre + pi.msg + ' ' + xl("Guide'ı değiştirip üretim STL'ini yeniden alın."), pre ? 'fib' : 'guide']));
+      const te = x.issues.find(i => i.code === 'thin_edge');
+      if (te) out.push(['warn', 'Uyarı', pre + xl(`Üretim STL'inin bir kenarında ${fmt(te.min_wall_mm || 1)} mm'den ince küçük bir çıkıntı var (${fmt(+te.mm3 || 0, 1)} mm³); baskıdan sonra kontrol edip temizleyin.`), pre ? 'fib' : 'guide']);
       const co = x.issues.find(i => i.code === 'resolution_coarsened');
       if (co) out.push(co.coarser_than_preview ? ['crit', 'Kritik', pre + `Üretim STL'inin ızgarası ${fmt(co.used_mm, 2)} mm'ye kabalaştırıldı (istenen ${fmt(co.requested_mm, 2)} mm); önizlemeden kaba, delik ve yuvalar planı tutmayabilir. Guide'ı küçültüp üretim STL'ini yeniden alın.`, pre ? 'fib' : 'guide']
         : ['info', 'Bilgi', pre + `Üretim STL'inin ızgarası ${fmt(co.used_mm, 2)} mm'ye kabalaştırıldı (istenen ${fmt(co.requested_mm, 2)} mm); önizlemeden yine ince.`, pre ? 'fib' : 'guide']);
@@ -3163,6 +3250,7 @@
     S.planes.forEach((o, i) => { if (!o.ok) p.push(`Kesi ${i + 1}`); });
     S.screws.forEach((o, i) => { if (!o.ok) p.push(`Vida ${i + 1}`); });
     if (window.Fibula && Fibula.active() && !Fibula.approved()) p.push('Fibula planı');
+    if (window.Fibula && Fibula.waiting && Fibula.waiting()) p.push('Fibula planı: bacak BT\'si yüklenmedi');
     if (window.Fibula && Fibula.pending && Fibula.pending()) p.push('Fibula guide\'ı güncelleniyor');
     (window.PendingHooks || []).forEach(f => { try { f().forEach(x => p.push(x)); } catch (e) { /* optional gate */ } });
     return p;
@@ -3548,19 +3636,27 @@
   const CENTRE_R = 18;
   function cutSection(p, N) {
     const r = S.red; if (!r || !S.mask || !p || !N) return null;
-    const slab = Math.max(0.6, Math.max(...r.sp) * 0.6), q = V(), rad = r.sp.map(sp => Math.ceil(CENTRE_R / sp) + 1);
+    const slab = Math.max(0.6, Math.max(...r.sp) * 0.6), rad = r.sp.map(sp => Math.ceil(CENTRE_R / sp) + 1), R2 = CENTRE_R * CENTRE_R;
+    // world position and distance to the plane are linear along a grid row, so only the few cells of a row inside the
+    // slab are visited (a drag calls this for every new cut position; Denetim 9)
+    const [ai, aj, ak] = r.axes.map((a, d) => a.map(x => x * r.sp[d])), o = r.origin, di = ai[0] * N.x + ai[1] * N.y + ai[2] * N.z;
     let c = p.clone(), out = null;
     for (let it = 0; it < 5; it++) {
-      const ci = G.indexOf(r, [c.x, c.y, c.z]), m = V(); let cnt = 0, far = 0;
+      const ci = G.indexOf(r, [c.x, c.y, c.z]), m = V(); let cnt = 0, far = 0, mx = 0, my = 0, mz = 0;
+      const iLo = Math.max(0, Math.floor(ci[0] - rad[0])), iHi = Math.min(r.nx - 1, Math.ceil(ci[0] + rad[0]));
       for (let k = Math.max(0, Math.floor(ci[2] - rad[2])); k <= Math.min(r.nz - 1, Math.ceil(ci[2] + rad[2])); k++)
-        for (let j = Math.max(0, Math.floor(ci[1] - rad[1])); j <= Math.min(r.ny - 1, Math.ceil(ci[1] + rad[1])); j++)
-          for (let i = Math.max(0, Math.floor(ci[0] - rad[0])); i <= Math.min(r.nx - 1, Math.ceil(ci[0] + rad[0])); i++) {
-            if (!S.mask[i + r.nx * (j + r.ny * k)]) continue;
-            q.set(...G.worldOf(r, i, j, k));
-            if (Math.abs(q.clone().sub(p).dot(N)) > slab) continue;
-            const d2 = q.distanceToSquared(c); if (d2 > CENTRE_R * CENTRE_R) continue;
-            m.add(q); cnt++; if (d2 > far) far = d2;
+        for (let j = Math.max(0, Math.floor(ci[1] - rad[1])); j <= Math.min(r.ny - 1, Math.ceil(ci[1] + rad[1])); j++) {
+          const x0 = o[0] + j * aj[0] + k * ak[0], y0 = o[1] + j * aj[1] + k * ak[1], z0 = o[2] + j * aj[2] + k * ak[2];
+          const d0 = (x0 - p.x) * N.x + (y0 - p.y) * N.y + (z0 - p.z) * N.z; let a = iLo, b = iHi;
+          if (Math.abs(di) > 1e-9) { const e1 = (-slab - d0) / di, e2 = (slab - d0) / di; a = Math.max(a, Math.floor(Math.min(e1, e2))); b = Math.min(b, Math.ceil(Math.max(e1, e2))); }
+          for (let i = a, row = r.nx * (j + r.ny * k); i <= b; i++) {
+            if (!S.mask[i + row] || Math.abs(d0 + i * di) > slab) continue;
+            const x = x0 + i * ai[0], y = y0 + i * ai[1], z = z0 + i * ai[2];
+            const d2 = (x - c.x) * (x - c.x) + (y - c.y) * (y - c.y) + (z - c.z) * (z - c.z); if (d2 > R2) continue;
+            mx += x; my += y; mz += z; cnt++; if (d2 > far) far = d2;
           }
+        }
+      m.set(mx, my, mz);
       if (cnt < 12) return out;
       m.multiplyScalar(1 / cnt); m.addScaledVector(N, -m.clone().sub(p).dot(N));   // kept in the plane
       const step = m.distanceTo(c); c = m; out = { c: c.clone(), r: Math.sqrt(far), n: cnt };
@@ -4107,7 +4203,10 @@
   // opened without a fibula, so the two models could not be seen together)
   async function samplePair(name) {
     if (name !== 'mandible_ct' || !(S.source && S.source.name === 'mandible_ct') || !window.Fibula || !Fibula.start || Fibula.active()) return;
-    await Fibula.start('sample_ct');
+    // the leg arrives seconds later: a case opened meanwhile (the last case, at start) keeps its own plan, no fibula is
+    // added to it (it dropped both approvals; Denetim 8 item 5, Denetim 9 B2)
+    const gen = S.planGen || 0, src = S.source;
+    await Fibula.start('sample_ct', null, () => (S.planGen || 0) === gen && S.source === src);
     if (Fibula.active() && Fibula.setView) Fibula.setView('s');
   }
   const sampleClick = name => { if (loadBlocked()) return; if (planned() && !confirm('Örnek vaka yüklensin mi? Mevcut plan (kesiler, vidalar, guide) silinir.')) return; loadSample(name); };
@@ -4192,7 +4291,7 @@ ${draft ? `<p>Onay bekleyen: ${esc(miss.join(', ') || '-')}${S.crit ? ` · ${S.c
 <h2>Rezeksiyon aralığı</h2><p>Lezyon ${fmt(S.lesion.from)} ile ${fmt(S.lesion.to)} mm arası, güvenlik payı ${fmt(S.lesion.margin)} mm${S.lesion.type && LESION_TYPES[S.lesion.type] ? ` (${esc(xl(LESION_TYPES[S.lesion.type][0]))})` : ''}${S.lesion.marginal != null ? ` · ${xl(`marjinal rezeksiyon, alt kenarda ${fmt(S.lesion.marginal, 1)} mm kemik kalır`)}` : ''}${S.g.pads ? ` · ${xl('pedli guide (deneysel)')}` : ''} · ${st(S.lesion)}</p>
 ${(() => { const r = window.ErrProp && ErrProp.run(); return r ? `<h2>${esc(xl('Hata yayılımı (öngörü)'))}</h2><p class="small">${esc(xl('Yuvadaki testere boşluğu ve guide oturma boşluğundan beklenen sapma aralığı (Monte Carlo; model örnek varsayımlara dayanır, ölçüm değildir).'))}</p><table><thead><tr><th>${esc(xl('Nokta'))}</th><th>${esc(xl('Ortanca'))}</th><th>%95</th><th>${esc(xl('En çok'))}</th></tr></thead><tbody>${r.res.map(x => `<tr><td>${esc(x.name)}</td><td>${fmt(x.p50, 2)} mm</td><td>${fmt(x.p95, 2)} mm</td><td>${fmt(x.max, 2)} mm</td></tr>`).join('')}</tbody></table>` : ''; })()}
 ${window.Clinical ? `<h2>Klinik eşikler</h2><p class="small">${esc(xl('Kontrollerin kullandığı değerler; örnek değerlerdir, klinik ekip belirler.'))}${Clinical.changed().length ? ' ' + esc(xl('Bu kurulumda değiştirilmiş değerler * ile işaretli.')) : ''}</p><table><tbody>${Clinical.list().map(([t, v, u, ch]) => `<tr><td>${esc(xl(t))}${ch ? ' *' : ''}</td><td>${fmt(v, v >= 100 ? 0 : 1)} ${esc(u)}</td></tr>`).join('')}</tbody></table>` : ''}
-<h2>Kesi düzlemleri</h2><table><tr><th>Kesi</th><th>Konum</th><th>Yatay açı</th><th>Dikey açı</th><th>Yuva</th><th>Durum</th></tr>${S.planes.map((p, i) => `<tr><td>${i + 1}</td><td>${fmt(p.off)} mm</td><td>${fmt(p.yaw)}°</td><td>${fmt(p.pitch)}°</td><td>${fmt(p.w)} mm</td><td>${st(p)}</td></tr>`).join('')}</table>
+<h2>Kesi düzlemleri</h2><table><tr><th>Kesi</th><th>Konum</th><th>Yatay açı</th><th>Dikey açı</th><th>Yuva</th><th>Durum</th></tr>${S.planes.map((p, i) => `<tr><td>${i + 1}</td><td>${fmt(p.off)} mm</td><td>${fmt(p.yaw)}°</td><td>${fmt(p.pitch)}°</td><td>${fmt(p.w)} mm</td><td>${st(p)}</td></tr>`).join('')}${(M => M ? `<tr><td>Yatay</td><td>alt kenardan ${fmt(M.h, 1)} mm</td><td>–</td><td>–</td><td>${fmt(M.w)} mm</td><td>${st(S.lesion)}</td></tr>` : '')(S.lesion.marginal != null ? margPlane() : null)}</table>
 <h2>Vidalar</h2><table><tr><th>Vida</th><th>Konum (eksen, yanal)</th><th>Eğim</th><th>Matkap / kovan</th><th>Boy</th><th>Kemik içinde</th><th>Durum</th></tr>${S.screws.map((s, i) => { const si = R && R.screwInfo[i]; return `<tr><td>${i + 1}</td><td>${fmt(s.u)}, ${fmt(s.v)} mm</td><td>${fmt(s.tiltU, 0)}°, ${fmt(s.tiltV, 0)}°</td><td>${fmt(s.d)} / ${fmt(s.D)} mm</td><td>${fmt(s.len, 0)} mm</td><td>${si && si.ok ? fmt(si.inBone) + ' mm' : '-'}</td><td>${st(s)}</td></tr>`; }).join('')}</table>
 <h2>Guide gövdesi</h2><table>${gp.map(([k, v, u]) => `<tr><td>${k}</td><td>${fmt(v)} ${u}</td></tr>`).join('')}${R ? `<tr><td>Temas alanı</td><td>${fmt(R.contact, 0)} mm²</td></tr><tr><td>Hacim</td><td>${fmt(R.volume / 1000, 2)} cm³</td></tr>` : ''}</table>
 ${S.prod && S.prod.key === prodKey() ? `<p>Üretim STL'i sunucuda yüzey tabanlı boolean ile üretildi: ${S.prod.watertight ? 'su geçirmez' : 'su geçirmez değil'}, ${S.prod.bodies} parça, ${fmt(S.prod.volume / 1000, 2)} cm³${S.prod.resolution ? `, ızgara ${fmt(S.prod.resolution, 2)} mm` : ''} (guide_uretim.stl${S.prod.sha256 ? `, SHA-256 <code>${S.prod.sha256}</code>` : ''}${S.prod.version ? `, ${xl('sunucu sürümü')} ${esc(String(S.prod.version))}` : ''}).${S.prod.productionOk === false ? ' <b>Sunucu bu STL\'i basılabilir bulmadı.</b>' : ''}${printLine(S.prod)}</p>` : '<p>Üretim STL\'i alınmadı; guide_onizleme_BASMAYIN.stl 0,4 mm voksel önizlemesidir, baskı için değildir.</p>'}
@@ -4242,7 +4341,7 @@ ${S.prod && S.prod.key === prodKey() ? `<p>Üretim STL'i sunucuda yüzey tabanl�
     const mask = new Uint8Array(nx * ny * nz), cut = c.thr == null ? 0.5 : 0.05, E = editsAt(c.ed === undefined && c.F === S.maskF ? segEdits() : c.ed || null, c.red);
     for (let k = 0; k < nz; k++) for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
       const hu = vol.hu[lo[0] + i + vol.nx * (lo[1] + j + vol.ny * (lo[2] + k))], w = G.worldOf(vol, lo[0] + i, lo[1] + j, lo[2] + k), v = i + nx * (j + ny * k);
-      if (c.thr != null && hu < c.thr) { if (E && E.add(w)) mask[v] = 1; continue; }
+      if (c.thr != null && hu < c.thr) { if (E && E.add(w)) mask[v] = 2; continue; }
       if (E && E.del(w)) continue;
       if (fieldAt(c.red, c.F, w) > cut) mask[v] = 1;
     }
@@ -4256,7 +4355,9 @@ ${S.prod && S.prod.key === prodKey() ? `<p>Üretim STL'i sunucuda yüzey tabanl�
       const nxy = nx * ny, out = new Uint8Array(mask.length);
       for (let k = 0, v = 0; k < nz; k++) for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++, v++) {
         const hu = vol.hu[lo[0] + i + vol.nx * (lo[1] + j + vol.ny * (lo[2] + k))];
-        if (mask[v]) { out[v] = Math.max(128, ramp(hu)); continue; }
+        // (a painted cell, 2, counts as full bone, so the surface lies on its outer side as in the preview; at 128 it lay
+        // through the cell's middle, and the guide stood up to 1 mm in the painted bone; Denetim 9)
+        if (mask[v]) { out[v] = mask[v] === 2 ? 255 : Math.max(128, ramp(hu)); continue; }
         if (hu >= c.thr) continue;
         // (a cell an edit erased stays 0, it is no ramp neighbour of the bone)
         if (E && E.del(G.worldOf(vol, lo[0] + i, lo[1] + j, lo[2] + k))) continue;
@@ -4333,7 +4434,18 @@ ${S.prod && S.prod.key === prodKey() ? `<p>Üretim STL'i sunucuda yüzey tabanl�
     const bin = atob(js.stl_b64), u8 = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
     return { stl: u8, watertight: js.watertight, bodies: js.bodies, volume: js.volume_mm3, clear: js.bone_clear_mm, inBone: js.in_bone_verts };
   }
-  const prodKey = () => JSON.stringify([S.source && S.source.fp, S.g, S.anchor && vec(S.anchor.p), S.anchor && vec(S.anchor.n), S.planes.map(p => [p.off, p.yaw, p.pitch, p.w]), S.screws.map(s => [s.u, s.v, s.tiltU, s.tiltV, s.d, s.D, s.sleeveH, s.part || 0]), S.segMethod, $('thr').value, [...S.selected].sort((a, b) => a - b), window.SegEdit ? SegEdit.key() : ''].concat(S.lesion.marginal != null ? [['marginal', S.lesion.marginal]] : []));
+  // everything the /guide request is made of (Denetim 9 B3-B6): a field left out here lets an old STL pass as the
+  // current plan's. The planning bone goes in by content (layers, brush, threshold and component choice all end in it),
+  // and so does what the preview hands to the server (wrap profile, insertion direction, wings).
+  const boneHash = (memo => F => {
+    if (!F) return 0; if (memo.has(F)) return memo.get(F);
+    const a = new Uint32Array(F.buffer, F.byteOffset, F.byteLength >> 2); let h = 0x811c9dc5, n = 0;
+    for (let i = 0; i < a.length; i++) if (a[i]) { h = Math.imul(h ^ a[i], 0x01000193); h = Math.imul(h ^ i, 0x01000193); n++; }
+    const v = `${n}:${h >>> 0}`; memo.set(F, v); return v;
+  })(new WeakMap());
+  const resKey = R => (R ? [R.wrapProfile || 0, R.seatDir ? [R.seatDir.tilt, R.seatDir.az] : 0, R.wings || 0] : 0);
+  const prodKey = () => JSON.stringify([boneHash(S.maskF), S.anchor && S.anchor.axis ? vec(S.anchor.axis) : 0, S.lesion.condyle || 0, S.planes.map(p => [p.pv || 0, p.pn || 0]),
+    S.result ? (S.result.parts && S.result.parts.length === 2 ? S.result.parts.map(q => resKey(q.result).concat([q.wrapProfile || 0])) : resKey(S.result)) : 0, S.source && S.source.fp, S.g, S.anchor && vec(S.anchor.p), S.anchor && vec(S.anchor.n), S.planes.map(p => [p.off, p.yaw, p.pitch, p.w]), S.screws.map(s => [s.u, s.v, s.tiltU, s.tiltV, s.d, s.D, s.sleeveH, s.part || 0]), S.segMethod, $('thr').value, [...S.selected].sort((a, b) => a - b), window.SegEdit ? SegEdit.key() : ''].concat(S.lesion.marginal != null ? [['marginal', S.lesion.marginal]] : []));
   // the bone of the production STL and of the guide preview (plan 1.2): on a threshold segmentation the CT itself at full
   // resolution (HU >= threshold inside the planning bone), also after brush / eraser edits: the edits (segEdits, on the
   // 0.8 mm grid) then add the painted cells and take out the erased ones, and only there the surface is the 0.8 mm
@@ -4358,21 +4470,26 @@ ${S.prod && S.prod.key === prodKey() ? `<p>Üretim STL'i sunucuda yüzey tabanl�
     // the part of the bar for the next server call (weight w): its progress, and a queue notice while the server is busy
     const call = w => { const a = at / W, b = (at += w) / W, txt = busyRun && busyRun.text; let queued = false;
       return (f, st) => { if (st === 'queue') { if (!queued) { queued = true; busyFrac(a, 'Sunucu başka bir işi bitiriyor; sırada…'); } return; } if (queued) { queued = false; busyFrac(a, txt); } busyFrac(a + (b - a) * f); }; };
-    stage('Sunucuda üretim STL\'i hazırlanıyor…'); await sleep();
+    stage('Sunucuda üretim STL\'i hazırlanıyor…');
+    // the STL belongs to the plan as it is NOW: the screen stays live while the server works, so the key is taken before
+    // the request, never after the reply (an edit made meanwhile would have made the old STL the new plan's; Denetim 9 B3)
+    const key = prodKey(), Q = { vol: S.vol, red: S.red, F: S.maskF, thr: segThr(), ed: segEdits(), marg: margPlane() }, R0 = S.result;
+    const one = two ? null : Object.assign({}, Q, { g: clone(S.g), P: S.anchor.p.clone(), pls: planesWorld(), scs: screwsWorld(), wrapProfile: R0 && R0.wrapProfile, seatDir: R0 && R0.seatDir, wings: R0 && R0.wings }, frameAxes());
+    await sleep();
     try {
       let r;
       if (two) {
         // a two-frame guide: one server call per piece on its own frame, the two STLs joined into one file
         const rs = [];
-        for (const pt of S.result.parts) rs.push(await serverGuide(Object.assign({ vol: S.vol, red: S.red, F: S.maskF, thr: segThr(), g: pt.g, P: pt.frame.P, pls: pt.pls, gap: pt.gap, scs: pt.lug ? pt.scs.concat([pt.lug]) : pt.scs, wrapProfile: pt.wrapProfile, seatDir: pt.result.seatDir, wings: pt.result.wings, marg: margPlane() }, pt.frame), ac.signal, call(1)));
+        for (const pt of R0.parts) rs.push(await serverGuide(Object.assign({}, Q, { g: pt.g, P: pt.frame.P, pls: pt.pls, gap: pt.gap, scs: pt.lug ? pt.scs.concat([pt.lug]) : pt.scs, wrapProfile: pt.wrapProfile, seatDir: pt.result.seatDir, wings: pt.result.wings }, pt.frame), ac.signal, call(1)));
         r = { stl: mergeStl(rs[0].stl, rs[1].stl), watertight: rs.every(x => x.watertight), bodies: rs.reduce((s, x) => s + x.bodies, 0), volume: rs.reduce((s, x) => s + x.volume, 0), faces: rs.reduce((s, x) => s + x.faces, 0), ms: rs.reduce((s, x) => s + x.ms, 0),
           productionOk: rs.every(x => x.productionOk), issues: rs.flatMap((x, k) => x.issues.map(i => Object.assign({ piece: k + 1 }, i))), screwsMissing: rs.reduce((s, x) => s + x.screwsMissing, 0), screwNos: rs.flatMap(x => x.screwNos),
           resolution: Math.max(...rs.map(x => x.resolution || 0)) || null, requestedResolution: rs[0].requestedResolution, version: rs[0].version,
           printChecks: rs.every(x => x.printChecks) ? ['thin_wall_mm3', 'bone_overlap_mm3', 'undercut_mm3'].reduce((o, k) => Object.assign(o, { [k]: rs.reduce((a, x) => a + (+x.printChecks[k] || 0), 0) }), { min_wall_mm: rs[0].printChecks.min_wall_mm }) : null };
-      } else r = await serverGuide(Object.assign({ vol: S.vol, red: S.red, F: S.maskF, thr: segThr(), g: S.g, P: S.anchor.p, pls: planesWorld(), scs: screwsWorld(), wrapProfile: S.result && S.result.wrapProfile, seatDir: S.result && S.result.seatDir, wings: S.result && S.result.wings, marg: margPlane() }, frameAxes()), ac.signal, call(1));
+      } else r = await serverGuide(one, ac.signal, call(1));
       // the connecting bar: a separate part, its own server call (exact solids; the server also measures its bone clearance)
-      if (withBar) { stage('Sunucuda bağlantı köprüsü hazırlanıyor…'); const done = call(0.1); r.bar = await serverBar(S.result.bar.spec, ac.signal); done(1); }
-      S.prod = Object.assign(r, { key: prodKey(), sha256: await sha256Bytes(r.stl) });
+      if (withBar) { stage('Sunucuda bağlantı köprüsü hazırlanıyor…'); const done = call(0.1); r.bar = await serverBar(R0.bar.spec, ac.signal); done(1); }
+      S.prod = Object.assign(r, { key, sha256: await sha256Bytes(r.stl) });
       if (r.bar && r.bar.stl) r.bar.sha256 = await sha256Bytes(r.bar.stl);
       $('prodMsg').textContent = `${xl("Üretim STL'i hazır:")} ${r.watertight ? xl('su geçirmez') : xl('SU GEÇİRMEZ DEĞİL')}, ${xl(`${r.bodies} parça`)}${r.bodies > (S.g.split ? 2 : 1) ? ' ' + xl("(BEKLENENDEN FAZLA PARÇA, guide'ı kontrol edin)") : ''}, ${fmt(r.volume / 1000, 2)} cm³, ${xl(`${r.faces} üçgen`)}. ${xl('Pakete guide_uretim.stl olarak eklenir.')}`;
       const pw = prodWhy(r); if (pw) $('prodMsg').textContent += ' ' + pw;
@@ -4516,7 +4633,7 @@ ${S.prod && S.prod.key === prodKey() ? `<p>Üretim STL'i sunucuda yüzey tabanl�
       anchor: S.anchor ? { p: vec(S.anchor.p), n: unit(S.anchor.n), axis: unit(S.anchor.axis), ...(S.anchor.base ? { base: { p: vec(S.anchor.base.p), n: unit(S.anchor.base.n), c: vec(S.anchor.base.c) } } : {}) } : null,
       g: clone(S.g), gAuto: clone(S.gAuto), lesion: clone(S.lesion), planes: clone(S.planes), screws: clone(S.screws),
       ...(S.boneOk ? { boneOk: S.boneOk } : {}),
-      perSide: +$('perSide').value || 2, guideOn: !!S.guideOn, resRemoved: !!S.resRemoved, surgeon: $('surgeon').value.trim(), fibula: S.fib ? clone(S.fib.plan) : null,
+      perSide: +$('perSide').value || 2, guideOn: !!S.guideOn, resRemoved: !!S.resRemoved, surgeon: $('surgeon').value.trim(), fibula: S.fib ? clone(S.fib.plan) : (window.Fibula && Fibula.waiting && Fibula.waiting()) || null,
       measures: clone(S.measures || []), ext: window.PlanExt ? Object.fromEntries(Object.entries(PlanExt).map(([k, f]) => [k, f.get()])) : {},
       // the studio version that wrote the plan (not part of the approval hash: audit.js leaves it out)
       software: { studio: studioVersion() },
@@ -4535,7 +4652,7 @@ ${S.prod && S.prod.key === prodKey() ? `<p>Üretim STL'i sunucuda yüzey tabanl�
     return `${t('Yazılım sürümü:')} ${v.studio || t('bilinmiyor (sunucusuz önizleme)')}${v.guide_server && v.guide_server !== v.studio ? ` · ${t('üretim sunucusu')} ${v.guide_server}` : ''}`;
   }
   async function applyPlan(plan) {
-    S.restoring = true; S.autoAnchor = false;
+    S.restoring = true; S.autoAnchor = false; S.planGen = (S.planGen || 0) + 1;
     try {
       const t0 = Number(plan.seg && plan.seg.thr), thr = Number.isFinite(t0) ? Math.max(120, Math.min(800, Math.round(t0 / 10) * 10)) : 250;
       if (plan.seg && typeof plan.seg.method === 'string' && /^Yapay zeka/.test(plan.seg.method) && !/^Yapay zeka/.test(S.segMethod || ''))
@@ -4618,6 +4735,8 @@ ${S.prod && S.prod.key === prodKey() ? `<p>Üretim STL'i sunucuda yüzey tabanl�
       if (window.Fibula) { try { await Fibula.apply(plan.fibula || null); } catch (e) { console.warn('plan fibula', e); alertMsg('Plandaki fibula bölümü okunamadı.'); } }
       if (window.PlanExt) for (const k in PlanExt) if (!PlanExt[k].pre) await setExt(k);
       if (!S.anchor) { updatePanels(); render(); }
+      // the parts of the plan set after the guide's rebuild (the canal check) count in the checks at once (Denetim 9 B14)
+      else if (S.result) { renderChecks(); renderAppr(); }
       // C1: a plan saved with the old slot design (wide slot, no rim) is said once on opening, with the one-click fix
       const worst = S.planes.reduce((m, p) => Math.max(m, slotPlay(p.w, S.g.blade, slotDepth(S.g))), 0);
       if (S.planes.length && worst > SLOT_PLAY_MAX + 1e-6) alertMsg(xl(`Bu plan eski yuva tasarımıyla kaydedilmiş: testere yuvada ${fmt(worst, 1)}°'ye kadar eğilebilir (en çok ${SLOT_PLAY_MAX}°). Kontroller'de "Yuvayı bıçağa uydur" tüm kesileri tek tıkla düzeltir; düzeltilen kesiler yeniden onaylanır.`));
@@ -4642,8 +4761,8 @@ ${S.prod && S.prod.key === prodKey() ? `<p>Üretim STL'i sunucuda yüzey tabanl�
   function sfetch(u, o) { return window.ServerAuth ? ServerAuth.fetch(u, o) : fetch(u, o); }
   function serverUrl() { return ($('aiUrl').value || '').trim().replace(/\/+$/, ''); }
   function select(sel) { if (sel) S.guideSel = false; S.sel = sel; emit('select', sel); renderElements(); rebuildElementParts(S.result ? S.result.pls : planesWorld(), S.result ? S.result.screwInfo : []); applyExplode(); render(); }
-  window.Studio = { setVisible, userHidden: () => [...userHidden], bg: bgCall, loadSample, samplePair, sampleFor, SAMPLES, chooseAxis, nearestPiece, netsOf, blurNetsOf, renamePart, partName, guideBuilds: () => guideBuilds, mandibleView, endModes, onEndModes, startLoad, loadStopped, loadBusy: () => committing, LOAD_CANCELLED, renderComps, setGuideRot, setGuideRoll, planFromLesion, fitWrap, anchorFromLesion, placeScrews, caseLine, renderParts, setOpacity, resEnds, splitGap, cutMisses, evalScrew, resectedAt, resectedNear, resPiece, boneTrack, cutAlongBone, cutSection, centreCut, margPlanes, bestScrew,
-    margPlane, margBlock, resetPlan, boneSections, autoPrep, exportPackage, sha256Bytes, prodRecord, sizeBody, autoBody, buildGuideSet, cutsAngle, cutFrame, pieceFrames, pieceBody, screwBodyOn, pieceWrapTop, frameAt, stumpGap, mergeStl, mergeMeshes, AUTO_DEFAULT, G_DEFAULT, unapproveAll, pendingList: pending, gizmo, proxy, syncGizmo, gz, gizmoStart, gizmoApply, cutMoveBasis, moveCutTo, moveSpace, cutNormal, turnCut, live, camF, ctlF, setSplit, resize, goTo, refPos, approveItem, renderChecks, updateMarkers, placeMarkers, renderElements, esc, ray, toWorldRed, setMode, rebuildBone, segment, S, parts, buildGuide, boneAtIn, meshFromNets, applyExplode, renderer, bus, emit, render, scene, camera, controls, renderer, V, fmt, planOf, applyPlan, openPlan, frameAxes, planesWorld, screwWorld, schedule, select, serverUrl, alertMsg, busy, busyFrac, busySpan, busyText, boneAt, unapprove, mat, setPart, COLORS, fitTo, rebuildResection, regenerate, updatePanels, sleep, fieldAt, serverGuide, guideRequest, stlOf, offer, zip, zipBytes, G, segThr, screwsWorld, deg, readSample, readDicom, stamp, clone, renderAppr, setVolume, boneField, simplifyMesh, BAR, barPlan, barSdf, buildBarMesh, placeLug, longCase, axisOffBone, ramusAxis, stopSides, LONG_MM, CUT_OFF_MAX, prodKey, productionSTL, exportOne, softOcc, boneDoubt, boneKey, runFix, printIssues, printLine, serverBar, guideField, lockState: () => lock, bonelessCut, qualityCheck, syncQC, segEdits, editsAt, slotDefault, slotDepth, slotPlay, SLOT_PLAY_MAX, reframe, exclusive, settled, makeGuide, screwSlotGap, screwsNearSlots, clearScrew, clearSlotScrews, sleeveSlotGap, SCREW_SLOT_GAP, SCREW_SLOT_MIN, prodReply, prodWhy, gateChecks, swInfo, swLine, sfetch, reportHTML, lesionMargins, anchorFromSlice, ramusAxis };
+  window.Studio = { wingCuts, sleeveWall, SLEEVE_WALL_MIN, setVisible, userHidden: () => [...userHidden], bg: bgCall, loadSample, samplePair, sampleFor, SAMPLES, chooseAxis, nearestPiece, netsOf, blurNetsOf, renamePart, partName, guideBuilds: () => guideBuilds, mandibleView, endModes, onEndModes, startLoad, loadStopped, loadBusy: () => committing, LOAD_CANCELLED, renderComps, setGuideRot, setGuideRoll, planFromLesion, fitWrap, anchorFromLesion, placeScrews, caseLine, renderParts, setOpacity, resEnds, splitGap, cutMisses, evalScrew, resectedAt, resectedNear, resPiece, boneTrack, cutAlongBone, cutSection, centreCut, margPlanes, bestScrew,
+    margPlane, margBlock, patientAxes, resetPlan, boneSections, autoPrep, exportPackage, sha256Bytes, prodRecord, sizeBody, autoBody, buildGuideSet, cutsAngle, cutFrame, pieceFrames, pieceBody, screwBodyOn, pieceWrapTop, frameAt, stumpGap, mergeStl, mergeMeshes, AUTO_DEFAULT, G_DEFAULT, unapproveAll, pendingList: pending, gizmo, proxy, syncGizmo, gz, gizmoStart, gizmoApply, cutMoveBasis, moveCutTo, moveSpace, cutNormal, turnCut, live, camF, ctlF, setSplit, resize, goTo, refPos, approveItem, renderChecks, updateMarkers, placeMarkers, renderElements, esc, ray, toWorldRed, setMode, rebuildBone, segment, S, parts, buildGuide, boneAtIn, meshFromNets, applyExplode, renderer, bus, emit, render, scene, camera, controls, renderer, V, fmt, planOf, applyPlan, openPlan, frameAxes, planesWorld, screwWorld, schedule, select, serverUrl, alertMsg, busy, busyFrac, busySpan, busyText, boneAt, unapprove, mat, setPart, COLORS, fitTo, rebuildResection, regenerate, updatePanels, sleep, fieldAt, serverGuide, guideRequest, stlOf, offer, zip, zipBytes, G, segThr, screwsWorld, deg, readSample, readDicom, stamp, clone, renderAppr, setVolume, boneField, simplifyMesh, BAR, barPlan, barSdf, buildBarMesh, placeLug, longCase, axisOffBone, ramusAxis, stopSides, LONG_MM, CUT_OFF_MAX, prodKey, productionSTL, exportOne, softOcc, boneDoubt, boneKey, runFix, printIssues, printLine, serverBar, guideField, lockState: () => lock, bonelessCut, qualityCheck, syncQC, segEdits, editsAt, slotDefault, slotDepth, slotPlay, SLOT_PLAY_MAX, reframe, exclusive, settled, makeGuide, screwSlotGap, screwsNearSlots, clearScrew, clearSlotScrews, sleeveSlotGap, SCREW_SLOT_GAP, SCREW_SLOT_MIN, prodReply, prodWhy, gateChecks, swInfo, swLine, sfetch, reportHTML, lesionMargins, anchorFromSlice, ramusAxis };
   bus.addEventListener('planeDragged', () => { renderElements(); schedule(true, 'drag'); });
   // messages assembled at run time are written in the language that was active: write them again when it changes
   if (window.addEventListener) window.addEventListener('langchange', () => { try { renderChecks(); renderAppr(); syncLesion(); } catch (e) { /* no case open yet */ } });

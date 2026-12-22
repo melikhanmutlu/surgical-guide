@@ -37,7 +37,7 @@ window.AnkScrew = (function () {
   let seq = 0, picking = false, cache = null;
 
   const r3 = a => a.map(x => Math.round(x * 1000) / 1000);
-  const anchor = s => A.pieces().find(p => p.name === s.piece && p.c.distanceTo(V(...s.c)) < 5) || A.pieces().find(p => p.c.distanceTo(V(...s.c)) < 5) || null;
+  const anchor = s => A.pieceAt(s.c);
   const bones = () => A.pieces().filter(p => p.role !== 'talus' && p.role !== 'out');
   const talus = () => A.pieces().find(p => p.role === 'talus') || null;
   const sdfW = (p, w) => A.sdfAt(p, A.toOwn(p, w));
@@ -91,7 +91,7 @@ window.AnkScrew = (function () {
   }
 
   // ---------- analysis of every screw (cached on the screws and the pieces' motions) ----------
-  const keyOf = () => JSON.stringify(screws) + JSON.stringify(A.pieces().map(p => [p.label, p.name, p.role, p.t.toArray(), p.q.toArray()]));
+  const keyOf = () => JSON.stringify(screws) + JSON.stringify(A.pieces().map(p => [p.label, p.shape, p.name, p.role, p.t.toArray(), p.q.toArray()]));
   function analyse() {
     const k = keyOf(); if (cache && cache.key === k) return cache.res;
     const J = screws.length ? joint() : null, tal = talus(), list = bones(), x = V();
@@ -106,17 +106,18 @@ window.AnkScrew = (function () {
         const b = inBone(x, list); if (b) hits.set(b, (hits.get(b) || 0) + LIM.step);
       }
       const order = [...hits.keys()], far = order[order.length - 1];
-      return { s, w, m, talusIn, joint: J && J.length ? jd - r : null, pieces: order.map(p => p.name), purchase: order.length > 1 ? hits.get(far) : null, far: far ? far.name : null,
+      return { s, w, m, talusIn, joint: J && J.length ? jd - r : null, pieces: order.map(p => p.name), bones: order, purchase: order.length > 1 ? hits.get(far) : null, far: far ? far.name : null,
         tip: { P: w.E.clone(), Q: w.E.clone().addScaledVector(w.d, L) }, over: m.exit != null ? L - m.exit : null };
     });
     res.forEach((a, i) => { a.clear = null; if (a.lost) return; res.forEach((b, j) => { if (j === i || b.lost) return; const c = segDist(a.tip.P, a.tip.Q, b.tip.P, b.tip.Q) - (a.s.D + b.s.D) / 2; if (a.clear == null || c < a.clear.c) a.clear = { c, with: b.s.id }; }); });
     cache = { key: k, res }; return res;
   }
   const label = s => `${(KIND[s.kind] || KIND.click).name} ${screws.filter(z => z.kind === s.kind).indexOf(s) + 1}`;
-  // every finding of every screw: { id, lvl, msg } (msg Turkish "Vida adı: …", translated where shown)
+  // every finding of every screw: { id, lvl, msg, txt } (msg Turkish "Vida adı: …", txt in the interface language; {0}: a
+  // piece's or a screw's name, looked up apart: Ankle.named)
   function issues() {
     if (!on() || !screws.length) return [];
-    const o = [], add = (a, lvl, msg) => o.push({ id: a.s.id, lvl, msg: `${label(a.s)}: ${msg}` });
+    const o = [], add = (a, lvl, msg, nm) => o.push({ id: a.s.id, lvl, msg: `${label(a.s)}: ${msg.replace('{0}', nm)}`, txt: `${xl(label(a.s))}: ${A.named(msg, nm)}` });
     analyse().forEach(a => {
       if (a.lost) { add(a, 'warn', 'tutunduğu parça bulunamadı; vidayı yeniden yerleştirin.'); return; }
       if (a.talusIn) add(a, 'crit', 'eklemi geçip talusa giriyor.');
@@ -124,15 +125,15 @@ window.AnkScrew = (function () {
       else if (a.joint != null && a.joint < LIM.joint) add(a, 'warn', `eklem yüzeyine ${fmt(a.joint, 1)} mm yaklaşıyor (örnek eşik ${LIM.joint} mm).`);
       if (a.over != null && a.over > LIM.over) add(a, 'crit', `karşı korteksten ${fmt(a.over, 1)} mm taşıyor (örnek eşik ${LIM.over} mm); boyu kısaltın.`);
       if (a.m.t0 == null || a.m.t0 > LIM.offBone) add(a, 'warn', 'giriş noktası kemikte değil.');
-      if (a.pieces.length < 2) add(a, 'warn', `kırık hattını geçmiyor (yalnız ${a.pieces.length ? a.pieces[0] : '–'} içinde).`);
-      else if (a.purchase != null && a.purchase < LIM.purchase) add(a, 'warn', `karşı parçada (${a.far}) yalnız ${fmt(a.purchase, 0)} mm tutunuyor (örnek eşik ${LIM.purchase} mm).`);
+      if (a.pieces.length < 2) add(a, 'warn', 'kırık hattını geçmiyor (yalnız {0} içinde).', a.pieces.length ? a.pieces[0] : '–');
+      else if (a.purchase != null && a.purchase < LIM.purchase) add(a, 'warn', `karşı parçada ({0}) yalnız ${fmt(a.purchase, 0)} mm tutunuyor (örnek eşik ${LIM.purchase} mm).`, a.far);
       const w = a.clear && a.s.id < a.clear.with ? screws.find(z => z.id === a.clear.with) : null;
-      if (w && a.clear.c < 0) add(a, 'crit', `${label(w)} ile çakışıyor.`);
-      else if (w && a.clear.c < LIM.clear) add(a, 'warn', `${label(w)} ile arasında ${fmt(a.clear.c, 1)} mm kalıyor (örnek eşik ${LIM.clear} mm).`);
+      if (w && a.clear.c < 0) add(a, 'crit', '{0} ile çakışıyor.', label(w));
+      else if (w && a.clear.c < LIM.clear) add(a, 'warn', `{0} ile arasında ${fmt(a.clear.c, 1)} mm kalıyor (örnek eşik ${LIM.clear} mm).`, label(w));
     });
     return o;
   }
-  const checks = () => issues().map(i => [i.lvl, i.lvl === 'crit' ? 'Kritik' : 'Uyarı', xl(i.msg), 'ank']);
+  const checks = () => issues().map(i => [i.lvl, i.lvl === 'crit' ? 'Kritik' : 'Uyarı', i.txt, 'ank']);
   (window.ExtraChecks = window.ExtraChecks || []).push(checks);
 
   // ---------- placing ----------
@@ -198,12 +199,28 @@ window.AnkScrew = (function () {
   // the drill for each screw diameter (solid screws: 2.7 -> 2.0, 3.5 -> 2.5, 4.0 cancellous -> 2.5, 4.5 -> 3.2 mm); the
   // hole and the sleeve follow the cutting guide's material and sleeve choice (AnkGuide.holeOf)
   const DRILL = { 2.7: 2.0, 3.5: 2.5, 4.0: 2.5, 4.5: 3.2 };
-  let dg = null;          // { key, piece, mesh, info, req }
-  const dgKey = name => JSON.stringify(screws.filter(z => z.piece === name)) + JSON.stringify(window.AnkGuide && AnkGuide.state() ? [AnkGuide.state().prm.mat, AnkGuide.state().prm.sleeve] : null);
+  let dg = null;          // { key, piece, mesh, info, req, mat }
+  // the drill guide is planned: { c } the centre of its piece, in the plan (PlanExt.ankDrill). Planned and not built for
+  // the screws as they are (reopened case, changed screw) = "due" (ankle.js items), so the package never goes out without
+  // it unnoticed. old: a plan saved before this was stored, known from its drill guide approval only; it stays out of the
+  // plan (and its hash), so the plan's engineer and surgeon approvals stand
+  let dgPlan = null;
+  const drillMat = () => { const s = window.AnkGuide && AnkGuide.state(), q = s ? s.prm : {}; return `mat:${q.mat || 'unset'}/${q.sleeve || 'printed'}`; };
+  const onPiece = p => screws.filter(z => anchor(z) === p);
+  const dgKey = p => JSON.stringify(onPiece(p)) + drillMat();
+  function drillPlanned() {
+    if (!on() || !dgPlan) return false;
+    if (!dgPlan.c) return screws.length > 0;
+    const p = A.pieceAt(dgPlan.c); return screws.some(z => (p ? anchor(z) === p : V(...z.c).distanceTo(V(...dgPlan.c)) < 5));
+  }
+  const drillDue = () => drillPlanned() && !dgLive();
+  function dropDrill() { dgPlan = null; dg = null; A.dropDrillAppr(); changed(); }
   const SLEEVE_H = 10;
-  async function drillGuide(name) {
-    const mine = screws.filter(s => s.piece === name), p = mine.length ? anchor(mine[0]) : null;
-    if (!p) return { why: 'Bu parçada vida yok.' };
+  // ref: the piece, or the name its first screw carries
+  async function drillGuide(ref) {
+    const s0 = typeof ref === 'string' ? screws.find(s => s.piece === ref) : null, p = typeof ref === 'string' ? (s0 ? anchor(s0) : null) : ref, mine = p ? onPiece(p) : [];
+    if (!mine.length) return { why: 'Bu parçada vida yok.' };
+    const name = mine[0].piece, key = dgKey(p), matK = drillMat();
     const ent = mine.map(s => V(...s.E)), dirs = mine.map(s => V(...s.d).normalize());
     const P0 = ent.reduce((a, b) => a.add(b), V()).multiplyScalar(1 / ent.length), e = 0.6;
     // the seat normal: the bone's outward normal averaged over the entries
@@ -224,13 +241,14 @@ window.AnkScrew = (function () {
     St.busy(true, xl('Matkap guide\'ı oluşturuluyor…'), { f: 0, restart: true }); await St.sleep();
     try {
       const r = await St.buildGuide({ g, P, u, v, n, pls: [], scs, bone: x => A.sdfAt(p, x) <= 0, field: occ, h: 0.4 });
-      dg = { key: dgKey(name), piece: p, name, mesh: r.mesh, scs, req: { g, P, u, v, n, pls: [], scs, wrapProfile: r.result.wrapProfile, seatDir: r.result.seatDir, gap: null },
+      dgPlan = { c: r3(p.c.toArray()), old: !!(dgPlan && dgPlan.old) };
+      dg = { key, mat: matK, piece: p, name, mesh: r.mesh, scs, req: { g, P, u, v, n, pls: [], scs, wrapProfile: r.result.wrapProfile, seatDir: r.result.seatDir, gap: null },
         info: { volume: r.result.volume, contact: r.result.contact, pieces: r.result.pieces, seat: r.result.seat, sleeves: r.result.screwInfo.map((si, k) => ({ id: mine[k].id, ok: !!si.ok, inBone: si.inBone || 0, d: scs[k].sc.d })) } };
       showDG(); St.emit('changed'); return { ok: true };
     } catch (e) { return { why: String(e.message || e) }; }
     finally { St.busy(false); render(); }
   }
-  const dgLive = () => !!(dg && dg.key === dgKey(dg.name) && on() && A.pieces().includes(dg.piece));
+  const dgLive = () => !!(dg && on() && A.pieces().includes(dg.piece) && dg.key === dgKey(dg.piece));
   function showDG() {
     if (!dgLive()) { St.setPart('ankDrill', null, null); return; }
     const g = new T.Group(), m = dg.mesh; m.position.copy(dg.piece.c).negate(); g.add(m);
@@ -244,7 +262,7 @@ window.AnkScrew = (function () {
     return [{ name: 'guide/vida_matkap_guide_onizleme_BASMAYIN.stl', data }];
   }
   function drillChecks() {
-    if (!on() || !dg) return [];
+    if (!drillPlanned()) return [];
     if (!dgLive()) return [['warn', 'Uyarı', xl('Vidalar ya da parçalar değişti; matkap guide\'ını yeniden oluşturun.'), 'ank']];
     const o = [];
     dg.info.sleeves.forEach(sl => { const s = screws.find(z => z.id === sl.id); if (!sl.ok && s) o.push(['crit', 'Kritik', xl(`${label(s)}: kovanın altında guide gövdesi yok ya da kemiğe ulaşmıyor.`), 'ank']); });
@@ -295,7 +313,7 @@ window.AnkScrew = (function () {
     box.innerHTML = `<p class="hint more">${xl('Vidalar redükte konumda planlanır ve girdikleri parçayla birlikte hareket eder. Boy önerisi: vida yönünde karşı kortekse kadar olan kemik eksi 2 mm, 2 mm adımlarla. Şablonlar literatürden örnektir; cerrah seçer.')}</p>
       <div class="btns"><button id="asMM">${xl('Medial malleol (2 vida)')}</button><button id="asPost">${xl('Posterior malleol (2 vida)')}</button><button id="asSynd">${xl('Sindesmoz')}</button>
       <button id="asPick" aria-pressed="${picking}">${picking ? xl('Kemiğe tıklayın…') : xl('Tıklayarak ekle')}</button></div>
-      ${screws.length ? `<div class="btns">${[...new Set(screws.map(z => z.piece))].map(nm => `<button data-dg="${esc(nm)}">${xl('Matkap guide\'ı')}: ${esc(xl(nm))}</button>`).join('')}</div>${dgLive() ? `<p class="hint">${xl('Matkap guide\'ı')} (${esc(xl(dg.name))}): ${fmt(dg.info.volume / 1000, 1)} cm³ · ${xl('kovan')} ${dg.info.sleeves.filter(x => x.ok).length}/${dg.info.sleeves.length}</p>` : ''}` : ''}
+      ${screws.length ? `<div class="btns">${[...new Set(screws.map(anchor))].filter(Boolean).map((p, i, a) => { const n = a.slice(0, i).filter(q => q.name === p.name).length; return `<button data-dg="${A.pieces().indexOf(p)}">${xl('Matkap guide\'ı')}: ${esc(xl(p.name))}${n ? ' ' + (n + 1) : ''}</button>`; }).join('')}${drillPlanned() ? `<button id="asDgX" class="ghost">${xl('Matkap guide\'ını kaldır')}</button>` : ''}</div>${dgLive() ? `<p class="hint">${xl('Matkap guide\'ı')} (${esc(xl(dg.name))}): ${fmt(dg.info.volume / 1000, 1)} cm³ · ${xl('kovan')} ${dg.info.sleeves.filter(x => x.ok).length}/${dg.info.sleeves.length}</p>` : ''}` : ''}
       ${screws.length ? `<div class="tbl"><table><thead><tr><th>${xl('Vida')}</th><th>${xl('Giriş')}</th><th>${xl('Çap')}</th><th>${xl('Boy (mm)')}</th><th>${xl('Karşı korteks (mm)')}</th><th>${xl('Geçtiği parçalar')}</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="hint">${xl('Henüz vida yok.')}</p>`}`;
     const tp = (id, k) => $(id) && $(id).addEventListener('click', () => { const r = template(k); if (r.why) St.alertMsg(xl(r.why)); });
     tp('asMM', 'mm'); tp('asPost', 'post'); tp('asSynd', 'synd');
@@ -303,7 +321,8 @@ window.AnkScrew = (function () {
     box.querySelectorAll('[data-sd]').forEach(el => el.addEventListener('change', () => setScrew(+el.dataset.sd, 'D', el.value)));
     box.querySelectorAll('[data-sl]').forEach(el => el.addEventListener('change', () => setScrew(+el.dataset.sl, 'L', el.value)));
     box.querySelectorAll('[data-sa]').forEach(el => el.addEventListener('click', () => setScrew(+el.dataset.sa, 'auto')));
-    box.querySelectorAll('[data-dg]').forEach(el => el.addEventListener('click', async () => { const r = await drillGuide(el.dataset.dg); if (r.why) St.alertMsg(xl(r.why)); }));
+    box.querySelectorAll('[data-dg]').forEach(el => el.addEventListener('click', async () => { const r = await drillGuide(A.pieces()[+el.dataset.dg]); if (r.why) St.alertMsg(xl(r.why)); }));
+    if ($('asDgX')) $('asDgX').addEventListener('click', dropDrill);
     box.querySelectorAll('[data-sx]').forEach(el => el.addEventListener('click', () => remove(+el.dataset.sx)));
   }
   function refresh() { render(); show(); showDG(); }
@@ -315,18 +334,26 @@ window.AnkScrew = (function () {
       screws = []; seq = 0; cache = null;
       if (Array.isArray(x)) x.slice(0, 20).forEach(s => {
         if (!s || typeof s.piece !== 'string' || !KIND[s.kind] || ![s.c, s.E, s.d].every(a => Array.isArray(a) && a.length === 3 && a.every(Number.isFinite))) return;
-        screws.push({ id: ++seq, kind: s.kind, piece: s.piece.slice(0, 40), c: s.c.map(Number), E: s.E.map(Number), d: s.d.map(Number), D: DIAS.includes(+s.D) ? +s.D : KIND[s.kind].D, L: Math.max(LIM.minLen, Math.min(LIM.maxLen, +s.L || LIM.minLen)) });
+        // the saved number stays: it is part of the plan hash and of the approvals
+        const id = Number.isInteger(s.id) && s.id > 0 && s.id < 1e6 && !screws.some(z => z.id === s.id) ? s.id : Math.max(0, ...screws.map(z => z.id)) + 1; seq = Math.max(seq, id);
+        screws.push({ id, kind: s.kind, piece: s.piece.slice(0, 40), c: s.c.map(Number), E: s.E.map(Number), d: s.d.map(Number), D: DIAS.includes(+s.D) ? +s.D : KIND[s.kind].D, L: Math.max(LIM.minLen, Math.min(LIM.maxLen, +s.L || LIM.minLen)) });
       });
       refresh();
     },
   };
+  // (undefined, not null, without one: plans saved before it keep their hash)
+  PlanExt.ankDrill = {
+    label: 'Matkap guide\'ı',
+    get: () => (drillPlanned() && !dgPlan.old ? { c: dgPlan.c.slice() } : undefined),
+    set(x) { const c = x && Array.isArray(x.c) && x.c.length === 3 && x.c.every(Number.isFinite) ? x.c.map(Number) : null; dgPlan = c ? { c, old: false } : A.hasDrillAppr() ? { c: null, old: true } : null; render(); },
+  };
   let tmo = null;
   ['changed', 'ankPieces', 'planApplied'].forEach(ev => bus.addEventListener(ev, () => { if (!on()) return; clearTimeout(tmo); tmo = setTimeout(refresh, 150); }));
-  bus.addEventListener('caseType', () => { if (!on()) { screws = []; picking = false; } refresh(); });
-  bus.addEventListener('volume', e => { if (!(e.detail && e.detail.restoring)) { screws = []; seq = 0; } cache = null; });
+  bus.addEventListener('caseType', () => { if (!on()) { screws = []; picking = false; dg = dgPlan = null; } refresh(); });
+  bus.addEventListener('volume', e => { if (!(e.detail && e.detail.restoring)) { screws = []; seq = 0; dg = dgPlan = null; } cache = null; });
   if ($('stAnkS')) $('stAnkS').addEventListener('toggle', () => { if (!$('stAnkS').open) picking = false; render(); });
   render();
 
   const done = () => screws.length > 0 && !checks().some(c => c[0] === 'crit');
-  return { on, issues, drillGuide, drillFiles, drillChecks, drillInfo: () => (dgLive() ? dg : null), DRILL, template, add, clickAt, remove, set: setScrew, suggest, march, analyse, checks, screws: () => screws.map(s => Object.assign({}, s)), world, done, segDist, LIM, KIND, render };
+  return { on, issues, drillGuide, drillFiles, drillChecks, drillInfo: () => (dgLive() ? dg : null), drillDue, drillMat, dropDrill, DRILL, template, add, clickAt, remove, set: setScrew, suggest, march, analyse, checks, screws: () => screws.map(s => Object.assign({}, s)), world, done, segDist, LIM, KIND, render };
 })();

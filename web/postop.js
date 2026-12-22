@@ -416,7 +416,9 @@ window.PostOp = (function () {
       clearKeep();
       const p = await prep(vol), m = vol.meta || {};
       const iso = d => (/^\d{8}$/.test(d || '') ? `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}` : '');
-      post = Object.assign(p, { source, ctDate: iso(m.acqDate) || iso(m.seriesDate) || iso(m.studyDate) });
+      post = Object.assign(p, { source, ctDate: iso(m.acqDate) || iso(m.seriesDate) || iso(m.studyDate),
+        // the scan's own critical quality findings (thick, tilted, uneven slices): the deviations are only as good as it is (Denetim 9)
+        qc: source === 'dicom' && St.qualityCheck ? St.qualityCheck(vol).filter(q => q[0] === 'crit').map(q => q[2]) : [] });
     } catch (e) { St.busy(false); msg = 'Ameliyat sonrası BT okunamadı: ' + e.message; render(); return; }
     await run();
   }
@@ -460,6 +462,7 @@ window.PostOp = (function () {
       <p class="hint more">Ameliyat sonrası BT plana hizalanır. Kesi, greft ve yüzey sapması ölçülür.</p>
       <span class="btns"><label class="filebtn"><svg class="i"><use href="#i-folder"/></svg>Post-op BT<input type="file" id="postDir" webkitdirectory multiple></label>${sample ? `<button id="postSim" ${hasPlan ? '' : 'disabled'} title="Plandan üretilen sentetik ameliyat sonrası BT: kesi 1 2 mm geniş, greft 1 kaydırılmış, tarama döndürülmüş">Sentetik deneme</button>` : ''}${post ? '<button id="postClr">Kaldır</button>' : ''}</span>
       ${msg ? `<p class="hint">${msg}</p>` : ''}
+      ${post && post.qc && post.qc.length ? `<p class="hint warn" id="postQc">${xl('Ameliyat sonrası BT kalitesi yetersiz; ölçülen sapmalar güvenilir değil:')} ${post.qc.map(xl).join(' ')}</p>` : ''}
       ${R ? `${R.stale ? '<p class="hint">Plan değişti. <button class="link" id="postRe">Yeniden hesapla</button></p>' : ''}
       <dl class="kv"><dt title="Kalan kemik yüzeyinin 1 mm içinde oturan kısmı ve kalan farkın RMS'i">Hizalama</dt><dd>${pc(R.reg.inl)}, RMS ${fmt(R.reg.rms, 2)} mm</dd>${R.ctDate ? `<dt>Post-op BT tarihi</dt><dd>${new Date(R.ctDate + 'T12:00:00').toLocaleDateString('tr-TR')}</dd>` : ''}
       ${R.surf.all ? `<dt title="Plana 1 mm ve 2 mm içinde kalan yüzey">Yüzey ≤ 1 / 2 mm</dt><dd>${pc(R.surf.all.in1)} / ${pc(R.surf.all.in2)}</dd>` : ''}${R.surf.graft ? `<dt title="Yalnız greft bölgesi">Greft ≤ 1 / 2 mm</dt><dd>${pc(R.surf.graft.in1)} / ${pc(R.surf.graft.in2)}</dd>` : ''}</dl>
@@ -516,6 +519,7 @@ window.PostOp = (function () {
     (R.landmarks || []).forEach(l => rows.push([l.name, !l.ok ? 'ölçülemedi' : l.angle ? `${fmt(l.plan, 1)}° → ${fmt(l.post, 1)}°` : `${fmt(l.disp)} mm`]));
     R.grafts.forEach(g => rows.push([`Greft ${g.no}`, g.ok ? xl(`kayma ${fmt(g.disp)} mm, eksen ${fmt(g.ang)}°, uçlar ${fmt(g.end0)} / ${fmt(g.end1)} mm`) : 'ölçülemedi']));
     if (R.surf.all) rows.push(['Yüzey sapması', `%${fmt(R.surf.all.in1 * 100, 0)} ≤ 1 mm, %${fmt(R.surf.all.in2 * 100, 0)} ≤ 2 mm`]);
+    if (post && post.qc && post.qc.length) rows.push(['BT kalitesi', xl('yetersiz; sapmalar güvenilir değil')]);
     if (R.stale) rows.push(['Not', 'Plan karşılaştırmadan sonra değişti.']);
     d.table(['Ölçü', 'Değer'], rows, [0.35, 0.65]);
   });

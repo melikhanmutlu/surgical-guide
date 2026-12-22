@@ -44,7 +44,8 @@ test('a guide built for another bone is not clipped by the jaw plan\'s marginal 
   assert.equal(diff, 0, `${diff} cells differ`);
   // the mandible's own builds do pass it
   const src = fs.readFileSync(REPO + '/web/app.js', 'utf8');
-  assert.ok((src.match(/marg: margPlane\(\)/g) || []).length >= 4, 'the mandible preview, fit and production builds pass marg');
+  // (the two production requests share one set of inputs since Denetim 9; what they send is checked in test_d9_chain.mjs)
+  assert.equal((src.match(/buildGuideSet\(Object\.assign\(\{ g: S\.g,[^\n]*marg: margPlane\(\)/g) || []).length, 2, 'the mandible preview and the fit pass marg');
   delete S.lesion.marginal;
 });
 

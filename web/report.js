@@ -168,6 +168,7 @@ window.Report = (function () {
   }
   const jpegOf = cv => { const b = atob(cv.toDataURL('image/jpeg', 0.88).split(',')[1]), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return { bytes: u, w: cv.width, h: cv.height, text: cv.textLayer || [] }; };
 
+  const marg = () => (S.lesion.marginal != null && St.margPlane ? St.margPlane() : null);
   // ---------- assembly order from the plan ----------
   function assembly() {
     const out = [], R = S.result, seat = R && R.seat && R.seat.ok ? (R.seat.best.tilt ? `${R.seat.best.tilt}° eğik` : 'dik') : 'dik';
@@ -176,6 +177,7 @@ window.Report = (function () {
     out.push(guides > 1 ? xl(`Mandibula guide'larını (${guides}) kemiğe ${seat} yönde oturtun; oturmanın tam olduğunu kontrol edin.`) : xl(`Mandibula guide'ını kemiğe ${seat} yönde oturtun; oturmanın tam olduğunu kontrol edin.`));
     if (S.screws.length) out.push(`${xl("Vida yuvalarını sırayla delin ve guide'ı sabitleyin:")} ${S.screws.map((s, i) => xl(`Vida ${i + 1} (${fmt(s.d)} mm matkap, ${fmt(s.len, 0)} mm)`)).join(', ')}.`);
     if (S.planes.length) out.push(`${xl('Osteotomileri yuvalardan yapın:')} ${S.planes.map((p, i) => xl(`Kesi ${i + 1}`)).join(', ')} ${xl(`(yuva ${fmt(Math.max(...S.planes.map(p => p.w)))} mm).`)}`);
+    const M = marg(); if (M) out.push(xl(`Marjinal rezeksiyon: yatay kesiyi yatay yuvadan yapın, alt kenarda ${fmt(M.h, 1)} mm kemik kalır. Dik kesiler yatay kesiye kadar iner, alt kenarı kesmeyin.`));
     out.push(xl('Guide\'ı çıkarın ve rezeke parçayı alın; parçayı rezeke model ile karşılaştırın.'));
     if (fib) {
       out.push(xl(`Fibula guide'ını bacağa oturtun ve vidalayın. Distal ${fmt(fib.distal_korunan_mm, 0)} mm korunur.`));
@@ -260,9 +262,10 @@ window.Report = (function () {
     if (shots.length) { d.h2('Görünümler'); d.images(shots); }
     if (slices.length) { d.h2('BT kesitleri'); d.images(slices); }
     d.h2('Kesim tablosu');
+    const M = marg();   // the horizontal cut of a marginal resection is a cut like the others: the PDF named only the upright ones (Denetim 9)
     const sorted = S.planes.slice().sort((a, b) => a.off - b.off);
-    d.table(['Kesi', 'Konum (eksen)', 'Yatay açı', 'Dikey açı', 'Yuva', 'Onay'], S.planes.map((p, i) => [`Kesi ${i + 1}`, `${fmt(p.off)} mm`, `${fmt(p.yaw)}°`, `${fmt(p.pitch)}°`, `${fmt(p.w)} mm`, p.ok ? (p.by || 'onaylı') : 'bekliyor']), [0.16, 0.2, 0.15, 0.15, 0.12, 0.22]);
-    d.text(`${xl(`Rezeksiyon: lezyon ${fmt(S.lesion.from)} – ${fmt(S.lesion.to)} mm, güvenlik payı ${fmt(S.lesion.margin)} mm`)}${S.lesion.condyle ? xl(`, kondil dahil (${S.lesion.condyle === 'R' ? 'sağ' : 'sol'}) rezeksiyon`) : ''}${S.g.split ? xl(', iki ayrı guide') : ''}${!S.lesion.condyle && sorted.length >= 2 ? xl(`, kesiler arası ${fmt(sorted.at(-1).off - sorted[0].off)} mm`) : ''}${S.resectedVolume ? xl(`, rezeke hacim ${fmt(S.resectedVolume / 1000, 2)} cm³`) : ''}.`, { size: 22 });
+    d.table(['Kesi', 'Konum (eksen)', 'Yatay açı', 'Dikey açı', 'Yuva', 'Onay'], S.planes.map((p, i) => [`Kesi ${i + 1}`, `${fmt(p.off)} mm`, `${fmt(p.yaw)}°`, `${fmt(p.pitch)}°`, `${fmt(p.w)} mm`, p.ok ? (p.by || 'onaylı') : 'bekliyor']).concat(M ? [['Yatay kesi', xl(`alt kenardan ${fmt(M.h, 1)} mm`), '–', '–', `${fmt(M.w)} mm`, S.lesion.ok ? (S.lesion.by || 'onaylı') : 'bekliyor']] : []), [0.16, 0.2, 0.15, 0.15, 0.12, 0.22]);
+    d.text(`${xl(`Rezeksiyon: lezyon ${fmt(S.lesion.from)} – ${fmt(S.lesion.to)} mm, güvenlik payı ${fmt(S.lesion.margin)} mm`)}${S.lesion.condyle ? xl(`, kondil dahil (${S.lesion.condyle === 'R' ? 'sağ' : 'sol'}) rezeksiyon`) : ''}${M ? `, ${xl(`marjinal rezeksiyon, alt kenarda ${fmt(M.h, 1)} mm kemik kalır`)}` : ''}${S.g.pads ? `, ${xl('pedli guide (deneysel)')}` : ''}${S.g.split ? xl(', iki ayrı guide') : ''}${!S.lesion.condyle && sorted.length >= 2 ? xl(`, kesiler arası ${fmt(sorted.at(-1).off - sorted[0].off)} mm`) : ''}${S.resectedVolume ? xl(`, rezeke hacim ${fmt(S.resectedVolume / 1000, 2)} cm³`) : ''}.`, { size: 22 });
     const P = S.prod && St.prodKey && S.prod.key === St.prodKey() ? S.prod : null;
     d.text(prodLine(P && { watertight: P.watertight, bodies: P.bodies, volume: P.volume, resolution: P.resolution || null, ok: P.productionOk !== false, src: P, sha256: P.sha256, version: P.version }, 'guide'), { size: 21, color: P && P.watertight && P.productionOk !== false ? C.ink : C.warn });
     if (S.screws.length) {
@@ -314,5 +317,5 @@ window.Report = (function () {
     catch (e) { St.busy(false); $('expMsg').textContent = 'PDF rapor oluşturulamadı: ' + e.message; }
   }
   $('expPdf').addEventListener('click', download);
-  return { build, download, pdfOf, accuracyRows };
+  return { build, download, pdfOf, accuracyRows, assembly };
 })();
