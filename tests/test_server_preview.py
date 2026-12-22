@@ -6,7 +6,7 @@ surface distance (median, 95th percentile, maximum = Hausdorff), piece count, an
 deterministic (same request -> same SHA-256). Synthetic bone and the built-in sample case only; a real series is
 compared when --real <dicom folder> is given (nothing of it is stored in the repository).
 
-    python3 tests/test_server_preview.py [--cases bar,sample,arc,arc_split2,arc_bar] [--real <dir> --cells body:L:45,angle:L:60]
+    python3 tests/test_server_preview.py [--cases bar,sample,arc,arc_split2,arc_bar,oblique] [--real <dir> --cells body:L:45,angle:L:60]
                                          [--out <dir>] [--keep]
 
 Expected differences (why the thresholds are not zero): the preview runs on a 0.4 mm grid over the 0.8 mm work volume
@@ -168,7 +168,7 @@ def verdict(res):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--cases", default="bar,sample,arc,arc_split2,arc_bar")
+    ap.add_argument("--cases", default="bar,sample,arc,arc_split2,arc_bar,oblique")
     ap.add_argument("--real", default=None, help="folder with one DICOM series (compared, never stored)")
     ap.add_argument("--cells", default="body:L:45,angle:L:60")
     ap.add_argument("--out", default=None); ap.add_argument("--keep", action="store_true")

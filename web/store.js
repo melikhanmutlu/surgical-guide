@@ -18,6 +18,11 @@ var xl = s => (window.I18N ? I18N.t(s) : s);
   const sfetch = (u, o) => (window.ServerAuth ? ServerAuth.fetch(u, o) : fetch(u, o));
 
   // ---------- backends ----------
+  // saveDraft(id, plan, o): o.base = the draft revision this page's plan was made from, o.by = this page. A draft some
+  // other page saved after that revision is not overwritten: the call fails with .conflict, or with o.park the plan is
+  // kept as a version of the case instead (Melikhan 2026-12-22; Denetim 9 I2-B13: the last tab to save won silently)
+  const changedElsewhere = () => Object.assign(new Error(xl('vaka başka bir sekmede ya da bilgisayarda değiştirildi')), { conflict: true });
+  const stale = (c, o) => o.base != null && o.base !== (c.rev || 0) && c.by !== o.by;
   function RestBackend(base) {
     const req = async (method, path, body, keep) => {
       const data = body ? JSON.stringify(body) : undefined;
@@ -25,6 +30,7 @@ var xl = s => (window.I18N ? I18N.t(s) : s);
       // goes as a normal request and the "unsaved changes" prompt still stands)
       const r = await sfetch(base + path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: data, ...(keep && data && data.length < 60000 ? { keepalive: true } : {}) });
       if (r.status === 401) throw new Error(xl('sunucu erişim anahtarını kabul etmedi (Ayarlar → Erişim anahtarını gir)'));
+      if (r.status === 409) throw changedElsewhere();
       if (!r.ok) throw new Error(`sunucu ${r.status}`);
       return r.json();
     };
@@ -33,7 +39,7 @@ var xl = s => (window.I18N ? I18N.t(s) : s);
       list: () => req('GET', '/cases'),
       create: m => req('POST', '/cases', m),
       get: id => req('GET', `/cases/${id}`),
-      saveDraft: (id, plan, keep) => req('PUT', `/cases/${id}/draft`, { plan }, keep),
+      saveDraft: (id, plan, o = {}) => req('PUT', `/cases/${id}/draft`, { plan, base_rev: o.base, by: o.by, ...(o.park ? { on_conflict: 'version', note: o.note || '', author: plan.surgeon || '' } : {}) }, o.keep),
       versions: id => req('GET', `/cases/${id}/versions`),
       addVersion: (id, v) => req('POST', `/cases/${id}/versions`, v),
       getVersion: (id, n) => req('GET', `/cases/${id}/versions/${n}`),
@@ -42,13 +48,17 @@ var xl = s => (window.I18N ? I18N.t(s) : s);
   function ArtifactBackend(db) {
     // drafts and plans are stored as JSON strings so partial updates never merge stale keys
     const caseDoc = id => db.doc(`cases/${id}`);
-    const out = d => { const x = d.data(); return { id: d.id, name: x.name, kind: x.kind, fingerprint: x.fingerprint, updated_at: x.updated_at, n_versions: x.n_versions || 0 }; };
+    const out = d => { const x = d.data(); return { id: d.id, name: x.name, kind: x.kind, fingerprint: x.fingerprint, updated_at: x.updated_at, rev: x.rev || 0, n_versions: x.n_versions || 0 }; };
     return {
       label: 'Sayfa veritabanı',
       async list() { const q = await db.collection('cases').orderBy('updated_at', 'desc').limit(50).get(); return q.docs.map(out); },
       async create(m) { const id = rid(); await caseDoc(id).set(Object.assign({}, m, { updated_at: nowISO(), n_versions: 0, draft_json: '' })); return { id }; },
       async get(id) { const d = await caseDoc(id).get(); if (!d.exists) throw new Error('vaka bulunamadı'); const x = d.data(); return Object.assign(out(d), { draft: x.draft_json ? JSON.parse(x.draft_json) : null }); },
-      async saveDraft(id, plan) { const t = nowISO(); await caseDoc(id).update({ draft_json: JSON.stringify(plan), updated_at: t }); return { ok: true, updated_at: t }; },
+      async saveDraft(id, plan, o = {}) {
+        const t = nowISO(), d = await caseDoc(id).get(), x = d.exists ? d.data() : {};
+        if (stale(x, o)) { if (!o.park) throw changedElsewhere(); const v = await this.addVersion(id, { plan, note: o.note || '', author: plan.surgeon || '' }); return { ok: true, updated_at: t, rev: x.rev || 0, parked: v.n }; }
+        await caseDoc(id).update({ draft_json: JSON.stringify(plan), updated_at: t, rev: (x.rev || 0) + 1, by: o.by || '' }); return { ok: true, updated_at: t, rev: (x.rev || 0) + 1 };
+      },
       async versions(id) { const q = await db.collection(`cases/${id}/versions`).orderBy('n', 'desc').limit(200).get(); return q.docs.map(d => { const x = d.data(); return { n: x.n, note: x.note, author: x.author, created_at: x.created_at }; }); },
       async addVersion(id, v) {
         const prev = await this.versions(id), n = (prev.length ? prev[0].n : 0) + 1, t = nowISO();
@@ -65,10 +75,16 @@ var xl = s => (window.I18N ? I18N.t(s) : s);
     const save = d => { try { localStorage.setItem(KEY, JSON.stringify(d)); } catch (e) { throw new Error('tarayıcı depolaması kullanılamıyor'); } };
     return {
       label: 'Bu tarayıcı',
-      async list() { const d = load(); return Object.entries(d.cases).map(([id, c]) => ({ id, name: c.name, kind: c.kind, fingerprint: c.fingerprint, updated_at: c.updated_at, n_versions: (d.versions[id] || []).length })).sort((a, b) => b.updated_at.localeCompare(a.updated_at)); },
+      async list() { const d = load(); return Object.entries(d.cases).map(([id, c]) => ({ id, name: c.name, kind: c.kind, fingerprint: c.fingerprint, updated_at: c.updated_at, rev: c.rev || 0, n_versions: (d.versions[id] || []).length })).sort((a, b) => b.updated_at.localeCompare(a.updated_at)); },
       async create(m) { const d = load(), id = rid(); d.cases[id] = Object.assign({}, m, { updated_at: nowISO(), draft: null }); save(d); return { id }; },
-      async get(id) { const c = load().cases[id]; if (!c) throw new Error('vaka bulunamadı'); return Object.assign({ id }, c); },
-      async saveDraft(id, plan) { const d = load(), t = nowISO(); d.cases[id].draft = plan; d.cases[id].updated_at = t; save(d); return { ok: true, updated_at: t }; },
+      async get(id) { const c = load().cases[id]; if (!c) throw new Error('vaka bulunamadı'); return Object.assign({ id, rev: 0 }, c); },
+      async saveDraft(id, plan, o = {}) {
+        const d = load(), t = nowISO(), c = d.cases[id];
+        if (stale(c, o)) { if (!o.park) throw changedElsewhere(); const v = await this.addVersion(id, { plan, note: o.note || '', author: plan.surgeon || '' }); return { ok: true, updated_at: t, rev: c.rev || 0, parked: v.n }; }
+        // (the same plan again is no change: another tab that only looked at the case does not disturb this one)
+        if (JSON.stringify(c.draft) !== JSON.stringify(plan)) Object.assign(c, { rev: (c.rev || 0) + 1, by: o.by || '' });
+        Object.assign(c, { draft: plan, updated_at: t }); save(d); return { ok: true, updated_at: t, rev: c.rev || 0 };
+      },
       async versions(id) { return (load().versions[id] || []).map(({ plan, ...v }) => v).reverse(); },
       async addVersion(id, v) { const d = load(), arr = d.versions[id] = d.versions[id] || [], n = arr.length + 1, t = nowISO(); arr.push({ n, note: v.note, author: v.author, created_at: t, plan: v.plan }); d.cases[id].updated_at = t; save(d); return { n }; },
       async getVersion(id, n) { return (load().versions[id] || []).find(v => v.n === n); },
@@ -106,6 +122,19 @@ var xl = s => (window.I18N ? I18N.t(s) : s);
   // ---------- state ----------
   let backend = null, caseId = null, caseName = '', lastJSON = null, userAt = -1e9, lastSnap = 0, snapTimer = null, saveTimer = null, pendingSave = null, creating = null, volGen = 0;
   let autosave = true, dirty = false;
+  // the draft revision this page's work builds on, per case (undefined: not known, a server without revisions)
+  const ME = rid() + rid(); let revs = new Map(), puts = 0, busyPuts = 0;
+  let clash = null;   // { id, plan, asked }: the open case was changed elsewhere and the person has not chosen yet
+  const PARKED = 'Başka sekmedeki değişiklikle çakışan çalışma'; // i18n-skip: a version note is stored data
+  // every draft goes out here. park: this page moves on (another case or scan opens), so a plan that cannot be saved
+  // as the draft any more is kept as a version of its case
+  async function putDraft(id, plan, o = {}) {
+    puts++; busyPuts++;
+    let r; try { r = await backend.saveDraft(id, plan, { by: ME, base: revs.get(id), note: PARKED, ...o }); } finally { busyPuts--; }
+    if (r && r.rev != null && !r.parked) revs.set(id, r.rev);
+    if (r && r.parked) St.alertMsg(xl(`Vaka başka yerde değiştirildiği için bu sekmedeki çalışma ${r.parked} numaralı sürüm olarak saklandı.`));
+    return r;
+  }
   try { autosave = localStorage.getItem('yolmed.autosave') !== '0'; } catch (e) {}
   const H = { list: [], idx: -1 };   // entries: {plan, label, at, cp}
   // a trusted gesture marks "the person did something": the next plan change becomes an undo step. Asking for an
@@ -235,7 +264,8 @@ var xl = s => (window.I18N ? I18N.t(s) : s);
     // a draft still waiting for its autosave belongs to the case that was open, not to the scan just loaded: it is
     // saved there now (or dropped when that case was never created), never into a case made for the new scan
     clearTimeout(saveTimer); const p = pendingSave, id = p && p.id; pendingSave = null; volGen++; creating = null;
-    if (p && id && backend) backend.saveDraft(id, p.plan).catch(err => St.alertMsg('Plan kaydedilemedi: ' + err.message));
+    if (clash && backend) putDraft(clash.id, clash.plan, { park: true }).catch(saveErr); endClash();
+    if (p && id && backend) putDraft(id, p.plan, { park: true }).catch(err => St.alertMsg('Plan kaydedilemedi: ' + err.message));
     caseId = null; caseName = ''; $('caseName').value = ''; H.list = []; H.idx = -1; lastJSON = null; lastSnap = performance.now(); updUndo(); renderCaseHead(); renderVersions([]); setSave('Kaydedilmedi');
     markCurrent();
   });
@@ -277,6 +307,7 @@ var xl = s => (window.I18N ? I18N.t(s) : s);
       const src = S.source || {};
       const name = $('caseName').value.trim() || `${src.type === 'sample' ? 'Örnek' : src.name || 'Vaka'} · ${new Date().toLocaleDateString('tr-TR')}`; // i18n-skip: default case name is stored data
       const r = await backend.create({ name, kind: S.kind || '', fingerprint: src.fp || '' });
+      revs.set(r.id, 0);
       if (gen === volGen) { caseId = r.id; caseName = name; remember(); renderCaseHead(); refreshList(); }
       return r.id;
     })();
@@ -289,8 +320,8 @@ var xl = s => (window.I18N ? I18N.t(s) : s);
   }
   async function saveNow() {
     if (!backend) return;
-    try { const id = await ensureCase(); clearTimeout(saveTimer); pendingSave = null; const r = await backend.saveDraft(id, St.planOf()); dirty = false; failed = 0; setSave('Kaydedildi ' + hhmm(r.updated_at || nowISO())); }
-    catch (e) { setSave('Kaydedilemedi', 'err'); St.alertMsg('Plan kaydedilemedi: ' + e.message); }
+    try { const id = await ensureCase(); clearTimeout(saveTimer); pendingSave = null; const r = await putDraft(id, St.planOf()); dirty = false; failed = 0; setSave('Kaydedildi ' + hhmm(r.updated_at || nowISO())); }
+    catch (e) { if (e.conflict) { onClash(caseId, St.planOf()); return; } setSave('Kaydedilemedi', 'err'); St.alertMsg('Plan kaydedilemedi: ' + e.message); }
   }
   function setAutosave(on) {
     autosave = on; $('autoSave').checked = on; $('saveNow').hidden = on;
@@ -302,7 +333,8 @@ var xl = s => (window.I18N ? I18N.t(s) : s);
   function queueSave(plan) {
     if (!backend) return;
     // a plan is saved to the case it was made in, whichever case is open when the timer fires (Denetim 9 B12)
-    if (pendingSave && pendingSave.id && pendingSave.id !== caseId) { const p = pendingSave; backend.saveDraft(p.id, p.plan).catch(saveErr); }
+    if (pendingSave && pendingSave.id && pendingSave.id !== caseId) { const p = pendingSave; putDraft(p.id, p.plan, { park: true }).catch(saveErr); }
+    if (clash && clash.id === caseId) { onClash(caseId, plan); return; }
     pendingSave = { id: caseId, plan }; setSave('Kaydediliyor…');
     saveIn(1000);
   }
@@ -310,20 +342,65 @@ var xl = s => (window.I18N ? I18N.t(s) : s);
   let failed = 0;   // saves that failed in a row: the plan stays pending, is tried again, and closing the page asks (B10)
   function saveIn(ms) {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => flush().catch(e => { if (failed === 1) saveErr(e); else setSave('Kaydedilemedi', 'err'); }), ms);
+    saveTimer = setTimeout(() => flush().catch(e => { if (e.conflict) return; if (failed === 1) saveErr(e); else setSave('Kaydedilemedi', 'err'); }), ms);
   }
-  async function flush(keep) {
+  // park (openCase, caseNew): the page leaves this case, an unanswered clash included; nothing of it is lost
+  async function flush(keep, park) {
+    if (park && clash) { const c = clash; await putDraft(c.id, c.plan, { park: true }); endClash(); }
     if (!pendingSave) return;
     clearTimeout(saveTimer); const p = pendingSave, gen = volGen; pendingSave = null;
     // (closing the page: only a case that exists can take the draft without waiting for a create)
     try {
       const id = p.id || caseId || (keep ? null : await ensureCase()); if (!id) { pendingSave = p; return; }
-      p.id = id; const r = await backend.saveDraft(id, p.plan, keep); failed = 0; if (!pendingSave) setSave('Kaydedildi ' + hhmm((r && r.updated_at) || nowISO()));
+      p.id = id; const r = await putDraft(id, p.plan, { keep, park: !!(keep || park) }); failed = 0; if (!pendingSave) setSave('Kaydedildi ' + hhmm((r && r.updated_at) || nowISO()));
     } catch (e) {
+      if (e.conflict) { if (gen === volGen) onClash(p.id, (pendingSave || p).plan); throw e; }
       failed++; if (!pendingSave && gen === volGen) { pendingSave = p; saveIn(Math.min(60000, 2500 * 2 ** failed)); }
       throw e;
     }
   }
+
+  // ---------- the same case changed in another tab or on another computer ----------
+  // Nothing is written over: autosave waits, the person chooses which work goes on, the other one is kept as a version.
+  function endClash() { if (!clash) return; clash = null; const d = $('dlgClash'); if (d && d.open && d.close) d.close(); }
+  function onClash(id, plan) {
+    clearTimeout(saveTimer); pendingSave = null; dirty = false; failed = 0;
+    const first = !clash; if (first) clash = { id, plan, asked: -Infinity }; else if (plan) clash.plan = plan;
+    setSave('Başka yerde değişti', 'err');
+    if (performance.now() - clash.asked > 60000) askClash();
+  }
+  function askClash() { const d = $('dlgClash'); if (!clash || !d || d.open) return; clash.asked = performance.now(); $('clashErr').textContent = ''; if (d.showModal) d.showModal(); else d.setAttribute('open', ''); }
+  async function solveClash(mine) {
+    const c = clash; if (!c) return;
+    try {
+      const other = await backend.get(c.id);
+      if (mine) {
+        // the other work first becomes a version; then this page's plan is the draft, unless it changed once more meanwhile
+        if (other.draft) await backend.addVersion(c.id, { plan: other.draft, note: PARKED, author: other.draft.surgeon || '' });
+        revs.set(c.id, other.rev); await putDraft(c.id, c.plan);
+        if (clash !== c) return;
+        const now = St.planOf(); endClash(); setSave('Kaydedildi ' + hhmm(nowISO())); loadVersions(); refreshList(); if (JSON.stringify(now) !== JSON.stringify(c.plan)) changedPlan(now);
+      } else {
+        await backend.addVersion(c.id, { plan: c.plan || St.planOf(), note: PARKED, author: (c.plan && c.plan.surgeon) || '' });
+        if (clash !== c) return;
+        endClash(); await openCase(c.id);
+      }
+    } catch (e) { if (e.conflict) { $('clashErr').textContent = xl('Vaka bu sırada yeniden değişti; bir daha deneyin.'); return; } $('clashErr').textContent = e.message; St.alertMsg('Plan kaydedilemedi: ' + e.message); }
+  }
+  $('clashOther').addEventListener('click', () => solveClash(false));
+  $('clashMine').addEventListener('click', () => solveClash(true));
+  $('saveState').addEventListener('click', askClash);
+  // coming back to a tab: a case changed elsewhere meanwhile is reported before the next edit, not after it
+  async function lookAgain() {
+    if (document.hidden || !backend || !caseId || waiting || clash || pendingSave || busyPuts || S.restoring || !revs.has(caseId)) return;
+    const id = caseId, base = revs.get(id), n = puts;
+    try {
+      const c = (await backend.list()).find(x => x.id === id);
+      if (c && c.rev != null && base != null && c.rev !== base && id === caseId && n === puts && !clash && !pendingSave) onClash(id, St.planOf());
+    } catch (e) { /* the next save tells */ }
+  }
+  document.addEventListener('visibilitychange', lookAgain);
+  if (window.addEventListener) window.addEventListener('focus', lookAgain);
 
   // ---------- case list ----------
   async function refreshList() {
@@ -338,13 +415,13 @@ var xl = s => (window.I18N ? I18N.t(s) : s);
   const markCurrent = () => $('caseList').querySelectorAll('li[data-id]').forEach(li => li.classList.toggle('cur', li.dataset.id === caseId));
   async function openCase(id) {
     try {
-      await flush();
+      await flush(false, true);
       St.busy(true, 'Vaka açılıyor…');
       const c = await backend.get(id);
       let plan = c.draft;
       if (!plan) { const vs = await backend.versions(id); if (vs.length) plan = (await backend.getVersion(id, vs[0].n)).plan; }
-      await flush();   // an edit made while the server answered goes to the case it was made in
-      waiting = null; caseId = c.id; caseName = c.name; remember(); renderCaseHead(); markCurrent();
+      await flush(false, true);   // an edit made while the server answered goes to the case it was made in
+      waiting = null; caseId = c.id; caseName = c.name; revs.set(c.id, c.rev); remember(); renderCaseHead(); markCurrent();
       loadVersions();
       if (!plan) { St.busy(false); setSave('Boş vaka'); return; }
       const ok = await St.openPlan(plan);
@@ -356,7 +433,7 @@ var xl = s => (window.I18N ? I18N.t(s) : s);
     if (!waiting || !e.detail || !e.detail.source || !S.source || e.detail.source.fp !== S.source.fp || e.detail.source.fp !== waiting.fp) return;
     // a draft of the work done while waiting still belongs to its own case
     const w = waiting, p = pendingSave, id = caseId; waiting = null;
-    if (p && id && id !== w.id) { clearTimeout(saveTimer); pendingSave = null; backend.saveDraft(p.id || id, p.plan).catch(saveErr); }
+    if (p && id && id !== w.id) { clearTimeout(saveTimer); pendingSave = null; putDraft(p.id || id, p.plan, { park: true }).catch(saveErr); }
     caseId = w.id; caseName = w.name; remember(); renderCaseHead(); markCurrent(); loadVersions();
     baseline('Vaka açıldı'); setSave('Açıldı');
   });
@@ -372,7 +449,7 @@ var xl = s => (window.I18N ? I18N.t(s) : s);
   async function loadVersions() { if (!caseId) { renderVersions([]); return; } try { renderVersions(await backend.versions(caseId)); } catch (e) { $('verMsg').textContent = 'Sürümler alınamadı: ' + e.message; } }
   async function saveVersion(note) {
     try {
-      const id = await ensureCase(); await flush();
+      const id = await ensureCase(); await flush().catch(e => { if (!e.conflict) throw e; });   // (a version is added, it overwrites nothing)
       const plan = St.planOf(), r = await backend.addVersion(id, { plan, note: note || '', author: plan.surgeon || '' });
       $('verMsg').textContent = `${xl('Sürüm')} S${r.n} ${xl('oluşturuldu.')}`; $('verNote').value = ''; dirty = false;
       if (H.idx >= 0) { H.list[H.idx].cp = `S${r.n}${note ? ' · ' + note : ''}`; renderHist(); }
@@ -389,11 +466,11 @@ var xl = s => (window.I18N ? I18N.t(s) : s);
     } catch (e) { $('verMsg').textContent = 'Sürüm yüklenemedi: ' + e.message; }
   }
   $('verSave').addEventListener('click', () => saveVersion($('verNote').value.trim()));
-  $('caseNew').addEventListener('click', async () => { try { await flush(); } catch (e) { saveErr(e); return; } waiting = null; caseId = null; caseName = ''; $('caseName').value = ''; renderCaseHead(); renderVersions([]); baseline(); setSave(autosave ? 'Yeni vaka; ilk değişiklikte kaydedilir' : 'Yeni vaka'); markCurrent(); });
+  $('caseNew').addEventListener('click', async () => { try { await flush(false, true); } catch (e) { saveErr(e); return; } waiting = null; caseId = null; caseName = ''; $('caseName').value = ''; renderCaseHead(); renderVersions([]); baseline(); setSave(autosave ? 'Yeni vaka; ilk değişiklikte kaydedilir' : 'Yeni vaka'); markCurrent(); });
   $('caseRefresh').addEventListener('click', refreshList);
   async function connect() {
     setSave('Bağlanıyor…');
-    backend = await pickBackend();
+    backend = await pickBackend(); revs = new Map(); endClash();
     renderCaseHead(); refreshList(); loadVersions(); setSave(caseId ? 'Bağlandı' : 'Kaydedilmedi');
   }
 
@@ -413,7 +490,7 @@ var xl = s => (window.I18N ? I18N.t(s) : s);
   })();
   window.addEventListener('beforeunload', e => {
     if (pendingSave) { flush(true).catch(() => {}); }
-    if (dirty || failed) { e.preventDefault(); e.returnValue = ''; }
+    if (dirty || failed || clash) { e.preventDefault(); e.returnValue = ''; }
   });
   window.CaseStore = { versionLabel, caseName: () => caseName || $('caseName').value.trim(), history: H, goTo, describe, saveNow, setAutosave, saveVersion };
 })();

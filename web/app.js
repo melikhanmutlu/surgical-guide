@@ -2188,7 +2188,8 @@
     const hard = ctx.hard !== undefined ? ctx.hard : hardAt;
     const wings = ctx.wings && !M0 ? pls.map(pw => slotWing(P, u, v, n, pw, g, boneAt, hard)) : [];
     const wLo = Math.min(0, ...wings.filter(Boolean).map(w => w[0] - (vc - g.W / 2))), wHi = Math.max(0, ...wings.filter(Boolean).map(w => w[1] - (vc + g.W / 2)));
-    const flX = g.slotFlange > 0 ? g.slotFlange : 0, lo = [uc - g.L / 2 - 4, vc - g.W / 2 - 4 - Math.max(stopX, flX, -wLo), -Math.max(g.wrap + 10, 30) - Math.max(0, g.L / 2 - 15) * 0.6], hi = [uc + g.L / 2 + 4, vc + g.W / 2 + 4 + Math.max(stopX, flX, wHi), g.clear + Math.max(g.wall + Math.max(maxSleeve, g.bridge), g.boss || 0) + 6];
+    const xLo = Math.min(uc - g.L / 2, ...wings.filter(w => w && w.length > 2).map(w => w[2])), xHi = Math.max(uc + g.L / 2, ...wings.filter(w => w && w.length > 2).map(w => w[3])), half = Math.max(xHi - uc, uc - xLo);
+    const flX = g.slotFlange > 0 ? g.slotFlange : 0, lo = [xLo - 4, vc - g.W / 2 - 4 - Math.max(stopX, flX, -wLo), -Math.max(g.wrap + 10, 30) - Math.max(0, half - 15) * 0.6], hi = [xHi + 4, vc + g.W / 2 + 4 + Math.max(stopX, flX, wHi), g.clear + Math.max(g.wall + Math.max(maxSleeve, g.bridge), g.boss || 0) + 6];
     const nx = Math.ceil((hi[0] - lo[0]) / h) + 1, ny = Math.ceil((hi[1] - lo[1]) / h) + 1, nz = Math.ceil((hi[2] - lo[2]) / h) + 1, N = nx * ny * nz, nxy = nx * ny;
     const toWorld = (a, b, c) => { const x = lo[0] + a * h, y = lo[1] + b * h, z = lo[2] + c * h; return [P.x + u.x * x + v.x * y + n.x * z, P.y + u.y * x + v.y * y + n.y * z, P.z + u.z * x + v.z * y + n.z * z]; };
     if (ctx.field && ctx.field.prepare) { const cs = []; for (const a of [0, nx - 1]) for (const b of [0, ny - 1]) for (const c of [0, nz - 1]) cs.push(toWorld(a, b, c)); ctx.field.prepare(cs); }
@@ -2266,13 +2267,13 @@
   // and the saw was guided over part of the cut): where the bone the cut goes through runs past the guide body across
   // the guide (v), the slot rim is carried along the cut over that bone, WING_PAD mm past it, at most WING_MAX mm past
   // the body edge. The bone is followed outwards from the body along the slot line (a gap of up to 2 mm is crossed).
-  // [vLo, vHi] in the guide frame, or null when the bone ends within the body and its flange.
-  const WING_MAX = 30, WING_PAD = 2, WING_DEPTH = 4;
+  // [vLo, vHi] (or [vLo, vHi, uLo, uHi], below) in the guide frame, or null when the bone ends within the body and its flange.
+  const WING_MAX = 30, WING_PAD = 2, WING_DEPTH = 4, WING_U_MAX = 45;
   function slotWing(P, u, v, n, pw, g, boneAt, hard) {
     const N = pw.N, a = N.dot(u), b = N.dot(v), c = N.dot(n); if (Math.abs(a) < 0.3) return null;
-    const d = (pw.pSlot || pw.p).clone().sub(P), e = a * d.dot(u) + b * d.dot(v) + c * d.dot(n), vc = g.vc || 0, q = V(), nLo = -Math.max(g.wrap + 10, 20);
+    const d = (pw.pSlot || pw.p).clone().sub(P), e = a * d.dot(u) + b * d.dot(v) + c * d.dot(n), vc = g.vc || 0, q = V(), nLo = -Math.max(g.wrap + 10, 20), tops = [];
     // a column of the slot line: 0 no bone, 1 bone, 2 teeth or metal (CT above the metal threshold: enamel or metal)
-    const col = vv => { let bone = 0; for (let nn = 4; nn >= nLo; nn -= 0.5) { const uu = (e - b * vv - c * nn) / a; q.copy(P).addScaledVector(u, uu).addScaledVector(v, vv).addScaledVector(n, nn); if (hard && hard(q)) return 2; if (!bone && boneAt(q)) { bone = 1; if (!hard) return 1; } } return bone; };
+    const col = vv => { let bone = 0; for (let nn = 4; nn >= nLo; nn -= 0.5) { const uu = (e - b * vv - c * nn) / a; q.copy(P).addScaledVector(u, uu).addScaledVector(v, vv).addScaledVector(n, nn); if (hard && hard(q)) return 2; if (!bone && boneAt(q)) { bone = 1; tops.push([vv, nn]); if (!hard) return 1; } } return bone; };
     // the bone is followed outwards until it ends, or until the teeth: the wing is carried over the bone the cut goes
     // through, never onto the crowns (enamel, fillings) nor past them onto the other jaw. Denetim 8, scenario K: on the
     // dentate body of the default sample the wings climbed 25 mm over the teeth (into the upper jaw where it was not
@@ -2281,7 +2282,18 @@
     const edge = g.W / 2 + (g.slotFlange > 0 ? g.slotFlange : 0), lim = g.W / 2 + WING_MAX;
     const tp = reach(1), tn = reach(-1), hi = tp == null ? 0 : Math.min(lim, tp), lo = tn == null ? 0 : Math.min(lim, tn);
     if (hi <= edge + 1 && lo <= edge + 1) return null;
-    return [+(vc - Math.max(lo, g.W / 2)).toFixed(2), +(vc + Math.max(hi, g.W / 2)).toFixed(2)];
+    const w = [+(vc - Math.max(lo, g.W / 2)).toFixed(2), +(vc + Math.max(hi, g.W / 2)).toFixed(2)];
+    // an oblique cut runs out through the ends of the body before it is past the bone: the slot rim follows the cut there
+    // too (Melikhan 2026-12-22; Denetim 9: it was cut off at the body's end and the saw ran on without guidance). Then
+    // the wing carries its reach along the guide as well, [vLo, vHi, uLo, uHi], at most WING_U_MAX mm past the body ends.
+    // Only the rim grows, along the bone under the cut: a longer body would leave a curved bone and seat worse.
+    // The bone top of every column of the slot line gives the slot's u there; 1 mm or less past the end is left as it is.
+    const uc = g.uc || 0, uAt = (vv, nn) => (e - b * vv - c * nn) / a, end = tops.filter(t => t[0] >= w[0] && t[0] <= w[1]), out = sg => 0.5 * new Set(end.filter(t => sg * (uAt(t[0], t[1]) - uc) > g.L / 2).map(t => t[0])).size;
+    if (out(1) <= 1 && out(-1) <= 1) return w;
+    const pad = ((pw.w || 0) / 2 + (g.bossW || 2)) / Math.abs(a) + 1, high = g.clear + (g.peri || 0) + Math.max(g.wall, g.boss || 0);
+    let uLo = uc - g.L / 2, uHi = uc + g.L / 2;
+    for (const [vv, nn] of end) for (const dv of [0, -WING_PAD, WING_PAD]) for (const z of [nn - WING_DEPTH, nn + high]) { const x = uAt(vv + dv, z); uLo = Math.min(uLo, x - pad); uHi = Math.max(uHi, x + pad); }
+    return w.concat([+Math.max(uLo, uc - g.L / 2 - WING_U_MAX).toFixed(2), +Math.min(uHi, uc + g.L / 2 + WING_U_MAX).toFixed(2)]);
   }
   // two separate guides: nothing between the outermost cuts except a capture flange beyond each slot
   function splitGap(g, pls) {
@@ -2939,16 +2951,18 @@
   // sleeve wall around the planned drill (the printed hole is `fit` wider); the least is the server's own wall limit
   // (yolmed_server.py PRINT_MIN_WALL: sample value, waits for clinical approval). Denetim 9: a sleeve of 0-0.4 mm passed
   const SLEEVE_WALL_MIN = 1.0, sleeveWall = sc => (sc.D - sc.d) / 2;
-  // how much of each slot wing lies past the body's ends: [{ i, lost }], over 1 mm
+  // the slot wings that follow an oblique cut past the body's ends (slotWing, [vLo, vHi, uLo, uHi]), on one guide or on
+  // each piece: [{ i, over, lost }]: over = how far the rim runs past the body, lost = how much of the wing (along v) lies
+  // even past WING_U_MAX, over 1 mm (the saw is not guided there)
   function wingCuts(R) {
-    if (!R || !R.wings || !S.anchor || S.g.split === 2) return [];
-    const { u, v, n } = frameAxes(), g = S.g, uc = g.uc || 0, vc = g.vc || 0, out = [];
-    R.wings.forEach((w, i) => {
-      const pw = w && R.pls && R.pls[i]; if (!pw) return;
-      const N = pw.N, a = N.dot(u), b = N.dot(v), d = (pw.pSlot || pw.p).clone().sub(S.anchor.p); if (Math.abs(a) < 0.05) return;
-      const e = a * d.dot(u) + b * d.dot(v) + N.dot(n) * d.dot(n);
-      let lost = 0; for (const [end, sg] of [[w[0], -1], [w[1], 1]]) { let k = 0; for (let t = vc + sg * g.W / 2; sg * (end - t) > 0; t += sg * 0.5) if (Math.abs((e - b * t) / a - uc) > g.L / 2) k += 0.5; lost = Math.max(lost, k); }
-      if (lost > 1) out.push({ i, lost });
+    if (!R || !S.anchor) return [];
+    const sets = R.parts && R.parts.length ? R.parts.map(p => ({ w: p.result.wings, pls: p.pls, g: p.g, f: p.frame })) : [{ w: R.wings, pls: R.pls, g: S.g, f: Object.assign({ P: S.anchor.p }, frameAxes()) }], out = [];
+    for (const { w: ws, pls, g, f } of sets) (ws || []).forEach((w, k) => {
+      const pw = w && w.length > 2 && pls && pls[k]; if (!pw) return;
+      const uc = g.uc || 0, vc = g.vc || 0, N = pw.N, a = N.dot(f.u), b = N.dot(f.v), d = (pw.pSlot || pw.p).clone().sub(f.P); if (Math.abs(a) < 0.05) return;
+      const e = a * d.dot(f.u) + b * d.dot(f.v) + N.dot(f.n) * d.dot(f.n), i = pw.pl ? S.planes.indexOf(pw.pl) : k;
+      let lost = 0; for (const [end, sg] of [[w[0], -1], [w[1], 1]]) { let m = 0; for (let t = vc + sg * g.W / 2; sg * (end - t) > 0; t += sg * 0.5) { const x = (e - b * t) / a; if (x < w[2] || x > w[3]) m += 0.5; } lost = Math.max(lost, m); }
+      out.push({ i: i < 0 ? k : i, over: Math.max(uc - g.L / 2 - w[2], w[3] - uc - g.L / 2), lost: lost > 1 ? lost : 0 });
     });
     return out;
   }
@@ -2985,7 +2999,9 @@
       });
       // a slot wing follows the oblique cut across the bone, but the body ends at L/2 (gkernel.js `outer`): the part past
       // it is not built and the saw runs there without a guide (Denetim 9)
-      wingCuts(S.result).forEach(w => out.push(['warn', 'Uyarı', xl(`Kesi ${w.i + 1} yuvasının kanadı guide'ın ucunda ${fmt(w.lost, 0)} mm kısa kalıyor; testere orada kılavuzsuz ilerler. Guide'ı uzatın.`), 'p' + w.i]));
+      wingCuts(S.result).forEach(w => out.push(w.lost
+        ? ['warn', 'Uyarı', xl(`Kesi ${w.i + 1} yuvasının kanadı guide'ın ucunda ${fmt(w.lost, 0)} mm kısa kalıyor; testere orada kılavuzsuz ilerler. Guide'ı uzatın.`), 'p' + w.i]
+        : ['info', 'Bilgi', xl(`Kesi ${w.i + 1} eğik: guide'ın yuva kenarı gövdenin ucunu ${fmt(w.over, 0)} mm geçerek kesiyi kemik boyunca izliyor.`), 'p' + w.i]));
       S.screws.forEach((sc, i) => { const t = sc ? sleeveWall(sc) : 9; if (t < SLEEVE_WALL_MIN - 1e-6) out.push(['crit', 'Kritik', xl(`Vida ${i + 1} kovanının duvarı ${fmt(t, 1)} mm (en az ${fmt(SLEEVE_WALL_MIN, 1)} mm); baskıda ya da delerken kırılır. Kovan dış çapını büyütün.`), 's' + i]); });
       // the bone of the production STL (plan 1.2): a threshold segmentation gives the CT at full resolution; an AI or
       // hand mask has only the 0.8 mm working grid, so the guide's contact surface follows its steps
@@ -4322,7 +4338,7 @@ ${S.prod && S.prod.key === prodKey() ? `<p>Üretim STL'i sunucuda yüzey tabanl�
   // the saw slots of a server request: the planes, and for a marginal resection the upright slots bounded below by the
   // horizontal one and the horizontal slot bounded by the upright cuts (as buildGuide clips them)
   function margPlanes(c, arr) {
-    const M = c.marg || null, out = c.pls.map((pl, k) => Object.assign({ p: arr(pl.pSlot || pl.p), N: arr(pl.N), w: pl.w }, !M && c.wings && c.wings[k] ? { wing: c.wings[k].slice() } : {}));
+    const M = c.marg || null, out = c.pls.map((pl, k) => Object.assign({ p: arr(pl.pSlot || pl.p), N: arr(pl.N), w: pl.w }, !M && c.wings && c.wings[k] ? Object.assign({ wing: c.wings[k].slice(0, 2) }, c.wings[k].length > 2 ? { wing_u: c.wings[k].slice(2) } : {}) : {}));
     if (!M || !out.length) return out;
     out.forEach(o => { o.clip = [{ p: arr(M.pSlot), N: arr(M.N), t: M.w / 2 }]; });
     out.push({ p: arr(M.pSlot), N: arr(M.N), w: M.w, clip: [{ p: arr(M.A.pSlot || M.A.p), N: arr(M.NA), t: M.A.w / 2 }, { p: arr(M.B.pSlot || M.B.p), N: arr(M.NB.clone().negate()), t: M.B.w / 2 }] });
@@ -4333,8 +4349,8 @@ ${S.prod && S.prod.key === prodKey() ? `<p>Üretim STL'i sunucuda yüzey tabanl�
     const g = Mg ? Object.assign({}, c.g, { side: c.v.dot(Mg.N) >= 0 ? 1 : -1 }) : c.g;
     const top = g.clear + Math.max(g.wall + Math.max(g.bridge, 0, ...c.scs.map(s => s.sc.sleeveH)), g.boss || 0) + 6;
     const ss = stopSides(g, c.v), sx = ss.pos || ss.neg ? (g.stopL || 6) : 0, sz = ss.pos || ss.neg ? (g.stopD || 5) : 0;
-    const wx = Math.max(0, ...(c.wings || []).filter(Boolean).map(w => Math.max((g.vc || 0) - w[0], w[1] - (g.vc || 0)) - g.W / 2));
-    const deep = Math.max(g.wrap + 4, ...(c.wrapProfile || []).map(q => 4 - q[1])) + sz, R = Math.hypot(Math.abs(g.uc || 0) + g.L / 2 + 4, Math.abs(g.vc || 0) + g.W / 2 + 4 + Math.max(sx, g.slotFlange > 0 ? g.slotFlange : 0, wx), Math.max(deep, top)) + 6, ic = G.indexOf(vol, arr(c.P)), dims = [vol.nx, vol.ny, vol.nz];
+    const wx = Math.max(0, ...(c.wings || []).filter(Boolean).map(w => Math.max((g.vc || 0) - w[0], w[1] - (g.vc || 0)) - g.W / 2)), wu = Math.max(0, ...(c.wings || []).filter(w => w && w.length > 2).map(w => Math.max((g.uc || 0) - w[2], w[3] - (g.uc || 0)) - g.L / 2));
+    const deep = Math.max(g.wrap + 4, ...(c.wrapProfile || []).map(q => 4 - q[1])) + sz, R = Math.hypot(Math.abs(g.uc || 0) + g.L / 2 + 4 + wu, Math.abs(g.vc || 0) + g.W / 2 + 4 + Math.max(sx, g.slotFlange > 0 ? g.slotFlange : 0, wx), Math.max(deep, top)) + 6, ic = G.indexOf(vol, arr(c.P)), dims = [vol.nx, vol.ny, vol.nz];
     const lo = [0, 1, 2].map(a => Math.max(0, Math.floor(ic[a] - R / vol.sp[a]))), hi = [0, 1, 2].map(a => Math.min(dims[a] - 1, Math.ceil(ic[a] + R / vol.sp[a])));
     const [nx, ny, nz] = [0, 1, 2].map(a => hi[a] - lo[a] + 1);
     if (nx < 2 || ny < 2 || nz < 2) throw new Error('Guide bölgesi hacmin dışında.');

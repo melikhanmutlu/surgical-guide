@@ -115,6 +115,26 @@ class SlotBoss(unittest.TestCase):
             Y.build_guide(q)
         self.assertEqual(e.exception.code, 400)
 
+    def test_wing_follows_an_oblique_cut_past_the_body_end(self):
+        """Denetim 9 / Melikhan 2026-12-22: planes[].wing_u = [uLo, uHi] carries the rim along an oblique cut past the
+        body's end (L/2 = 8 here); before, it was cut off there although the bone went on. Same field as gkernel.js."""
+        q = flat_request(5.0); q["g"]["L"] = 16
+        c, s = np.cos(np.radians(50)), np.sin(np.radians(50))
+        q["planes"][0].update({"N": [c, s, 0], "wing": [-10.0, 10.0]})
+        at = lambda y, off, z=1.3: [-y * s / c + off / c, y, z]          # beside the slot at height y
+        past = [at(y, off) for y in (-9.0, 9.0) for off in (-1.4, 1.4)]      # |x| about 9..13, past the body's 8
+        self.assertFalse(solid_at(mesh(Y.build_guide(q)), past).any())
+        q["planes"][0]["wing_u"] = [-15.0, 15.0]
+        out = Y.build_guide(q); tm = mesh(out)
+        self.assertTrue(tm.is_watertight and out["bodies"] == 1)
+        self.assertTrue(solid_at(tm, past).all())
+        self.assertFalse(solid_at(tm, [at(9, 0), at(-9, 0), [10.0, 0, 1.3], [-10.0, 0, 1.3]]).any())      # slot open, body as long as it was
+        for bad in ([-60.0, 15.0], [-3.0, 15.0], [-15.0], "x", [-15.0, float("inf")]):
+            q["planes"][0]["wing_u"] = bad
+            with self.assertRaises(Y.HttpError) as e:
+                Y._validate_guide(q)
+            self.assertEqual(e.exception.code, 400)
+
     def test_bad_boss_is_a_400(self):
         q = flat_request(5.0)
         q["g"]["boss"] = "high"

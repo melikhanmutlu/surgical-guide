@@ -2,6 +2,7 @@
 //  B8  a fibula picked in the model is found again when the plan is opened; one that is not there is said, approval off
 //  B9  a fibula plan waiting for its leg CT stays in the plan and keeps the package locked
 //  B10 a failed save is tried again; B11 a slow case server is waited for; B12 a pending edit goes to its own case
+//  I2-B13 two tabs on one case: neither overwrites the other, both works are kept (Melikhan 2026-12-22)
 //  B14 plan parts set after the guide's rebuild count in the checks at once
 // Synthetic data only. Run: node test_d9_cases.mjs
 import { test, run, assert } from './lib/t.mjs';
@@ -87,6 +88,47 @@ test('B10, B12: a failed save is tried again; an edit made while another case op
   down = false; await until(() => db.a.draft.surgeon === 'Dr 1', 'tried again', 12000);
   slow = 1800; const opening = bs.b.f(); await sleep(200); K.edit('2'); await opening; await sleep(1500);
   assert.equal(db.b.draft.surgeon, 'Dr B', 'the opened case keeps its own draft'); assert.equal(db.a.draft.surgeon, 'Dr 2', 'the edit is in the case it was made in');
+});
+
+test('I2-B13: one case in two tabs: the tab behind does not overwrite the other one, it asks; both works are kept', async () => {
+  // the case server's own rules (tests/server/test_server_audit.py: test_draft_changed_elsewhere_is_not_overwritten)
+  const mk = id => ({ id, name: id, draft: null, rev: 0, by: '', vs: [] }), db = { a: mk('a'), b: mk('b') };
+  const srv = async (u, o) => {
+    const m = /\/cases\/(\w+)(\/draft|\/versions)?(?:\/(\d+))?$/.exec(u), b = o && o.body ? JSON.parse(o.body) : null; if (!/\/cases/.test(u)) throw new Error('offline');
+    const c = m && db[m[1]], ver = v => { c.vs.unshift({ n: c.vs.length + 1, note: v.note, author: v.author, plan: v.plan, created_at: '2026-01-01T00:00:00Z' }); return c.vs[0].n; };
+    if (!m) return js(Object.values(db).map(x => ({ id: x.id, name: x.name, rev: x.rev, updated_at: '2026-01-01T00:00:00Z' })));
+    if (m[2] === '/versions') return js(b ? { n: ver(b) } : m[3] ? c.vs.find(v => v.n === +m[3]) : c.vs);
+    if (o && o.method === 'PUT') {
+      if (b.base_rev != null && b.base_rev !== c.rev && c.by !== b.by) return b.on_conflict === 'version' ? js({ rev: c.rev, parked: ver(b) }) : { ok: false, status: 409, json: async () => ({ error: 'changed' }) };
+      if (JSON.stringify(c.draft) !== JSON.stringify(b.plan)) { c.rev++; c.by = b.by; } c.draft = b.plan; return js({ rev: c.rev, updated_at: '2026-01-01T00:00:00Z' });
+    }
+    return js(JSON.parse(JSON.stringify(c)));
+  };
+  const btn = id => ({ dataset: { open: id }, addEventListener(t, f) { this.f = f; }, classList: { toggle() {} } });
+  const tab = async () => {
+    const K = await shop(srv); await until(() => K.back() === 'Sunucu', 'backend'); K.bs = { a: btn('a'), b: btn('b') }; K.$ = id => K.X.doc.getElementById(id);
+    if (!db.a.draft) { const p = K.St.planOf(); db.a.draft = { ...K.St.clone(p), surgeon: 'ilk' }; db.b.draft = { ...K.St.clone(p), surgeon: 'B' }; }
+    const list = K.$('caseList'); list.querySelectorAll = s => (/data-open/.test(s) ? Object.values(K.bs) : []); K.$('caseRefresh').click(); await until(() => K.bs.a.f, 'list'); await sleep(700);
+    K.asks = 0; const d = K.$('dlgClash'); d.open = false; d.showModal = () => { d.open = true; K.asks++; }; d.close = () => { d.open = false; };
+    await K.bs.a.f(); await K.St.settled(); await sleep(1500); return K;
+  };
+  const kept = who => db.a.vs.some(v => v.plan.surgeon === who), draft = () => db.a.draft.surgeon;
+  const A = await tab(), B = await tab();
+  A.edit('A1'); await until(() => draft() === 'Dr A1', 'A saved'); A.edit('A2'); await until(() => draft() === 'Dr A2', 'a tab is not behind its own saves');
+  assert.equal(A.asks, 0);
+  // B edits without having seen A's work
+  B.edit('B1'); await sleep(1800); assert.equal(draft(), 'Dr A2', 'A\'s work is not overwritten'); assert.equal(B.asks, 1, 'the person is asked');
+  B.edit('B2'); await sleep(1500); assert.equal(draft(), 'Dr A2'); assert.equal(B.asks, 1, 'asked once, not at every edit');
+  let held = false; B.win.beforeunload({ preventDefault() { held = true; } }); assert.ok(held, 'closing the tab before choosing asks');
+  // this tab goes on: A's work becomes a version
+  B.$('clashMine').click(); await until(() => draft() === 'Dr B2', 'B is the draft'); assert.ok(kept('Dr A2'), 'A\'s work is a version'); assert.ok(!B.$('dlgClash').open);
+  // A comes back to the front: told before it edits anything; it takes B's work, its own is kept
+  await A.win.focus(); assert.equal(A.asks, 1, 'told on coming back to the tab'); A.edit('A3'); await sleep(500);
+  A.$('clashOther').click(); await until(() => A.$('surgeon').value === 'Dr B2', 'A shows B\'s work'); assert.ok(kept('Dr A3'), 'A\'s own work is a version'); assert.equal(draft(), 'Dr B2');
+  await A.St.settled(); await sleep(1500); A.edit('A4'); await until(() => draft() === 'Dr A4', 'A saves again');
+  // B leaves for another case with an edit nobody could save: kept as a version
+  const asked = B.asks; B.edit('B5'); await sleep(500); await B.bs.b.f(); assert.equal(draft(), 'Dr A4'); assert.ok(kept('Dr B5'), 'the edit left behind is a version'); assert.equal(B.asks, asked); assert.equal(db.b.draft.surgeon, 'B');
+  assert.ok(B.says.some(t => /numaralı sürüm olarak saklandı/.test(t)), 'and it is said');
 });
 
 await run('denetim 9: cases, saves and the leg CT');

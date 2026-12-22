@@ -69,4 +69,27 @@ test('the body width read after a build leaves the wings out (7a277ac: the wings
   near(out.result.bodyW, off.result.bodyW, 0.5, 'same width as the guide without wings (within a voxel each side)');
 });
 
+// Melikhan 2026-12-22 (Denetim 9): on an oblique cut the wing stopped at the body's end (L/2) although the bone went on,
+// and the saw ran on without guidance. The slot rim now follows the cut there; the body keeps its length.
+const TALL = q => q.z < 0 && q.z > -6 && Math.abs(q.y) < 38 && Math.abs(q.x) < 90;
+const cutAt = (deg, off) => ({ p: V(off, 0, 0), N: V(Math.cos(deg * Math.PI / 180), Math.sin(deg * Math.PI / 180), 0), w: 0.8, off });
+for (const deg of [35, 50, -40]) test(`an oblique cut (${deg}°) past the body's end: the slot rim follows it over the whole bone`, async () => {
+  const g = Object.assign({}, St.G_DEFAULT, { wrapU: null, W: 22, wrap: 4, L: 60 }), out = await build(TALL, { hard: () => false, pls: [cutAt(deg, 14), cutAt(deg, -14)], g }), gr = out.grid, w = out.result.wings;
+  assert.equal(out.result.pieces, 1, 'one body');
+  assert.ok(w.every(x => x.length === 4 && x[2] <= -30 && x[3] >= 30), JSON.stringify(w));
+  // beside the slot, on both of its sides, at every v of the wing: the rim is there; the slot itself is open
+  const t = Math.tan(deg * Math.PI / 180), side = (0.4 + 1) / Math.cos(deg * Math.PI / 180);
+  for (const [off, k] of [[14, 0], [-14, 1]]) for (let vv = w[k][0] + 3; vv < w[k][1] - 3; vv += 2) {
+    const uu = off - vv * t; if (Math.abs(vv) < 13) continue;
+    for (const s of [-side, side]) assert.ok(occ(gr, uu + s, vv, g.clear + 2), `rim of cut ${k + 1} at v = ${vv} (u = ${(uu + s).toFixed(1)})`);
+    assert.equal(occ(gr, uu, vv, g.clear + 2), 0, `slot open at v = ${vv}`);
+  }
+  // only the rim: no body past its end away from the slots
+  assert.equal(occ(gr, 36, 0, g.clear + 1), 0, 'the body keeps its length');
+});
+test('a straight cut keeps its wing as it was (no reach along the guide)', async () => {
+  const g = Object.assign({}, St.G_DEFAULT, { wrapU: null, W: 22, wrap: 4, L: 60 }), out = await build(TALL, { hard: () => false, pls: [cutAt(0, 14), cutAt(10, -14)], g });
+  assert.ok(out.result.wings.every(w => w.length === 2), JSON.stringify(out.result.wings));
+});
+
 await run('test_wingteeth');

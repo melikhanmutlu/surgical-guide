@@ -994,6 +994,15 @@ button.ghost.danger { color: var(--crit); }
   </form>
 </dialog>
 
+<dialog id="dlgClash" aria-labelledby="dlgClashT">
+  <form method="dialog" class="dlg">
+    <header><h2 id="dlgClashT">Bu vaka başka yerde değişti</h2><button class="ibtn" value="cancel" aria-label="Kapat"><svg><use href="#i-x"/></svg></button></header>
+    <p class="hint">Vaka siz çalışırken başka bir sekmede ya da bilgisayarda kaydedildi. Hangisiyle devam edeceğinizi seçin; öbürü silinmez, Geçmiş sekmesinde sürüm olarak saklanır. Seçene kadar bu sekmedeki değişiklikler kaydedilmez.</p>
+    <p class="hint" id="clashErr" role="alert"></p>
+    <div class="btns"><button type="button" id="clashOther">Öbürünü aç</button><button type="button" class="primary" id="clashMine">Bu sekmedekiyle devam et</button></div>
+  </form>
+</dialog>
+
 <dialog id="dlgHelp" aria-labelledby="dlgHelpT">
   <form method="dialog" class="dlg">
     <header><h2 id="dlgHelpT">Kısayollar</h2><button class="ibtn" value="close" aria-label="Kapat"><svg><use href="#i-x"/></svg></button></header>

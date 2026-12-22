@@ -91,13 +91,14 @@ test('a sleeve thinner than the printable wall is critical, on both guides', asy
   assert.ok(W.Fibula.checks().some(c => c[0] === 'crit' && /Fibula vidası 1 kovanının duvarı 0/.test(c[2])), 'fibula'); if (f) S.fib.plan.fsc = f; else delete S.fib.plan.fsc;
 });
 
-test('a slot wing the body\'s end cuts off is reported with its length', () => {
-  const R = S.result, w = R.wings, pls = R.pls, g = S.g, h = g.L / 2 - (g.uc || 0), at = (yaw, off) => ({ N: V(Math.cos(yaw), Math.sin(yaw), 0), p: V(off, 0, 0) });
+test('a slot wing that follows an oblique cut past the body is reported; what is still cut off is a warning with its length', () => {
+  const R = S.result, w = R.wings, pls = R.pls, g = S.g, h = g.L / 2, at = (yaw, off) => ({ N: V(Math.cos(yaw), Math.sin(yaw), 0), p: V(off, 0, 0) });
   R.wings = [[-40, 40], null]; R.pls = [at(0, 14), at(0, -14)]; assert.equal(St.wingCuts(R).length, 0, 'a straight cut keeps its wing');
-  R.pls = [at(0.7, 14), at(0, -14)]; const c = St.wingCuts(R); assert.equal(c.length, 1); assert.ok(c[0].i === 0 && c[0].lost > 1 && c[0].lost <= 40, JSON.stringify(c));
-  // u = 14 - v tan(yaw) leaves the body at L/2: what is left of the 40 mm past there is lost
-  const past = 40 - (h + (14)) / Math.tan(0.7) ; assert.ok(Math.abs(c[0].lost - Math.max(past, 40 - (h - 14) / Math.tan(0.7))) <= 1, `${c[0].lost} mm, L ${g.L}`);
-  St.renderChecks(); assert.match($('checks').innerHTML, /kanadı guide'ın ucunda/); R.wings = w; R.pls = pls;
+  // u = 14 - v tan(yaw) reaches 48 mm at v = -40: inside the wing's reach nothing is lost
+  R.pls = [at(0.7, 14), at(0, -14)]; R.wings = [[-40, 40, -h, 50], null]; let c = St.wingCuts(R); assert.equal(c.length, 1); assert.ok(c[0].i === 0 && c[0].lost === 0 && Math.abs(c[0].over - (50 - h)) < 1e-9, JSON.stringify(c));
+  St.renderChecks(); assert.match($('checks').innerHTML + $('checksInfo').innerHTML, /gövdenin ucunu/); assert.doesNotMatch($('checks').innerHTML, /kısa kalıyor/);
+  R.wings = [[-40, 40, -h, 40], null]; c = St.wingCuts(R); assert.ok(Math.abs(c[0].lost - (40 - 26 / Math.tan(0.7))) <= 1, JSON.stringify(c));
+  St.renderChecks(); assert.match($('checks').innerHTML, /kanadı guide'ın ucunda/); R.wings = w; R.pls = pls; St.renderChecks();
 });
 
 test('B7: layer marks not split by are stored as a draft; reopening keeps the bone on screen', async () => {

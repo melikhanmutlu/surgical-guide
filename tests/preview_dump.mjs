@@ -3,7 +3,7 @@
 // stubbed fetch) and the preview mesh, so tests/test_server_preview.py can compare the server's STL with the preview.
 // Synthetic bone and the built-in sample case; a real series only when --real <folder> is given (nothing from it is
 // written anywhere but the output folder you name; never commit it).
-//   node tests/preview_dump.mjs <outdir> [--cases bar,sample,arc,arc_split2,arc_bar] [--real <dicom folder> --cells body:L:45,angle:L:60]
+//   node tests/preview_dump.mjs <outdir> [--cases bar,sample,arc,arc_split2,arc_bar,oblique] [--real <dicom folder> --cells body:L:45,angle:L:60]
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -13,7 +13,7 @@ const args = process.argv.slice(2);
 const out = args[0];
 if (!out) { console.error('usage: node tests/preview_dump.mjs <outdir> [--cases a,b] [--real <dir> --cells body:L:45]'); process.exit(2); }
 const opt = k => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : null; };
-const cases = (opt('--cases') || 'bar,sample,arc,arc_split2,arc_bar').split(',').filter(Boolean);
+const cases = (opt('--cases') || 'bar,sample,arc,arc_split2,arc_bar,oblique').split(',').filter(Boolean);
 const real = opt('--real'), cells = (opt('--cells') || 'body:L:45,angle:L:60').split(',').filter(Boolean);
 fs.mkdirSync(out, { recursive: true });
 
@@ -61,7 +61,7 @@ const ellipseBar = (hy, hz, len = 48) => (x, y, z) => Math.abs(x) < len && (y / 
 const ARC = (x, y, z) => { const r = Math.hypot(x, z + 45), th = Math.atan2(x, z + 45); if (Math.abs(th) > 1.25) return false; const d = 45 - 7 - r; return (y / 8) ** 2 + (d / 7) ** 2 < 1; };
 async function plan(offs, opts = {}) {
   S.anchor = { p: V(0, 0, 0), n: V(0, 0, 1), axis: V(1, 0, 0) };
-  S.planes = offs.map(off => ({ off, yaw: 0, pitch: 0, w: 1.2 }));
+  S.planes = offs.map(off => ({ off, yaw: opts.yaw || 0, pitch: 0, w: 1.2 }));
   S.g.split = opts.split || 0; if (opts.split) S.gAuto.split = 0;
   S.g.bar = opts.bar ? 1 : 0; S.gAuto.bar = 0;
   S.guideOn = true; St.placeScrews(); await St.rebuildResection();
@@ -102,6 +102,12 @@ for (const c of cases) {
   if (c === 'bar') { await volume(ellipseBar(10, 6)); await plan([-12, 12], { fit: true }); await dump(c); }
   else if (c === 'arc') { await volume(ARC, { x: 50, y: 24, z: 50 }); await plan([-25, 25], { fit: true }); await dump(c); }
   else if (c === 'arc_split2') { await volume(ARC, { x: 50, y: 24, z: 50 }); await plan([-25, 25], { split: 2 }); await dump(c); }
+  // oblique cuts on a tall flat bone (a ramus): the slot rims run on past the body's ends (Denetim 9, wing_u)
+  else if (c === 'oblique') {
+    await volume((x, y, z) => z < 0 && z > -6 && Math.abs(y) < 26 && Math.abs(x) < 62, { x: 66, y: 32, z: 20 }); await plan([-12, 12], { yaw: 48 });
+    if (!S.result.wings.every(w => w && w.length === 4)) throw new Error('oblique: no rim past the body (' + JSON.stringify(S.result.wings) + ')');
+    await dump(c);
+  }
   // two guides joined by the connecting bar (the long-resection layout): the bar is a third, separate request
   else if (c === 'arc_bar') { await volume(ARC, { x: 50, y: 24, z: 50 }); await plan([-25, 25], { split: 2, bar: true }); if (!(S.result.bar && S.result.bar.ok)) throw new Error('arc_bar: no bar (' + JSON.stringify(S.result.bar && S.result.bar.why) + ')'); await dump(c); }
   else if (c === 'sample') {

@@ -6,10 +6,12 @@ Endpoints (JSON unless noted). With YOLMED_TOKEN set every endpoint but /health 
 `Authorization: Bearer <token>`; cross-origin pages need YOLMED_ALLOWED_ORIGINS (seg_server.py lists the settings).
   GET  /health                          -> {backend, structures, version, store}  (503 when the case store is not writable)
   POST /segment?...                     (seg_server.py: int16 HU body -> uint8 labels)
-  GET  /cases                           -> [{id, name, kind, fingerprint, updated_at, n_versions}] newest first
+  GET  /cases                           -> [{id, name, kind, fingerprint, updated_at, rev, n_versions}] newest first
   POST /cases {name, kind, fingerprint} -> {id}                       (name: 1..200 characters)
-  GET  /cases/{id}                      -> {id, name, kind, fingerprint, draft, updated_at}
-  PUT  /cases/{id}/draft {plan}         -> {ok: true, updated_at}
+  GET  /cases/{id}                      -> {id, name, kind, fingerprint, draft, updated_at, rev}
+  PUT  /cases/{id}/draft {plan, base_rev?, by?, on_conflict?, note?} -> {ok: true, updated_at, rev}
+       base_rev: the draft revision the plan was made from. When another writer (by) has saved since, 409 and
+       nothing is written; with on_conflict "version" the plan is kept as a version instead: {ok, parked: n, rev}
   GET  /cases/{id}/versions             -> [{n, note, author, created_at}] newest first
   POST /cases/{id}/versions {plan, note, author} -> {n}     (immutable, n = 1, 2, 3 ... per case; author <= 200 characters)
   GET  /cases/{id}/versions/{n}         -> {n, plan, note, author, created_at}
@@ -141,6 +143,13 @@ class CaseStore:
         self.lock = threading.Lock()
         with self._conn() as c:
             c.executescript(self.SCHEMA)
+            # rev counts the draft's saves, by names the page that made the last one (two tabs on one case, put_draft);
+            # added to databases made before them
+            have = {r["name"] for r in c.execute("PRAGMA table_info(cases)")}
+            if "draft_rev" not in have:
+                c.execute("ALTER TABLE cases ADD COLUMN draft_rev INTEGER NOT NULL DEFAULT 0")
+            if "draft_by" not in have:
+                c.execute("ALTER TABLE cases ADD COLUMN draft_by TEXT")
 
     @contextlib.contextmanager
     def _conn(self):
@@ -170,7 +179,7 @@ class CaseStore:
 
     def list_cases(self):
         with self._conn() as c:
-            rows = c.execute("""SELECT c.id, c.name, c.kind, c.fingerprint, c.updated_at,
+            rows = c.execute("""SELECT c.id, c.name, c.kind, c.fingerprint, c.updated_at, c.draft_rev AS rev,
                                 (SELECT COUNT(*) FROM versions v WHERE v.case_id = c.id) AS n_versions
                                 FROM cases c ORDER BY c.updated_at DESC, c.rowid DESC""").fetchall()
         return [dict(r) for r in rows]
@@ -188,7 +197,7 @@ class CaseStore:
 
     def get_case(self, cid):
         with self._conn() as c:
-            r = c.execute("SELECT id, name, kind, fingerprint, draft, updated_at FROM cases WHERE id=?",
+            r = c.execute("SELECT id, name, kind, fingerprint, draft, updated_at, draft_rev AS rev FROM cases WHERE id=?",
                           (cid,)).fetchone()
         if r is None:
             raise HttpError(404, f"case not found: {cid}")
@@ -196,13 +205,33 @@ class CaseStore:
         d["draft"] = json.loads(d["draft"]) if d["draft"] is not None else None
         return d
 
-    def put_draft(self, cid, plan):
-        t = now_iso()
+    def put_draft(self, cid, plan, base_rev=None, by=None, park=False, note="", author=""):
+        """Save the draft. Without base_rev the last writer wins (older pages). With it, a draft someone else saved after
+        that revision is not overwritten: HttpError 409, or with `park` the plan
+        is kept as a version. The page that made the last save is never refused: its own later save, a retry after a
+        lost answer or the one sent while the page closes builds on what it wrote."""
+        t, text = now_iso(), json.dumps(plan, allow_nan=False)
         with self.lock, self._conn() as c:
-            cur = c.execute("UPDATE cases SET draft=?, updated_at=? WHERE id=?", (json.dumps(plan, allow_nan=False), t, cid))
-            if cur.rowcount == 0:
+            c.execute("BEGIN IMMEDIATE")
+            r = c.execute("SELECT draft, draft_rev, draft_by FROM cases WHERE id=?", (cid,)).fetchone()
+            if r is None:
                 raise HttpError(404, f"case not found: {cid}")
-        return t
+            rev = r["draft_rev"]
+            if text == r["draft"]:      # the same plan again is no change (another tab that only looked at the case)
+                return {"updated_at": t, "rev": rev}
+            if base_rev is not None and base_rev != rev and not (by and by == r["draft_by"]):
+                if not park:
+                    raise HttpError(409, "the case was changed elsewhere")
+                return {"updated_at": t, "rev": rev, "parked": self._insert_version(c, cid, text, note, author, t)}
+            c.execute("UPDATE cases SET draft=?, updated_at=?, draft_rev=?, draft_by=? WHERE id=?", (text, t, rev + 1, by, cid))
+        return {"updated_at": t, "rev": rev + 1}
+
+    @staticmethod
+    def _insert_version(c, cid, text, note, author, t):
+        n = c.execute("SELECT COALESCE(MAX(n), 0) + 1 FROM versions WHERE case_id=?", (cid,)).fetchone()[0]
+        c.execute("INSERT INTO versions (case_id, n, plan, note, author, created_at) VALUES (?,?,?,?,?,?)", (cid, n, text, note, author, t))
+        c.execute("UPDATE cases SET updated_at=? WHERE id=?", (t, cid))
+        return n
 
     def list_versions(self, cid):
         self.get_case(cid)
@@ -216,10 +245,7 @@ class CaseStore:
         with self.lock, self._conn() as c:
             if not c.execute("SELECT 1 FROM cases WHERE id=?", (cid,)).fetchone():
                 raise HttpError(404, f"case not found: {cid}")
-            n = c.execute("SELECT COALESCE(MAX(n), 0) + 1 FROM versions WHERE case_id=?", (cid,)).fetchone()[0]
-            c.execute("INSERT INTO versions (case_id, n, plan, note, author, created_at) VALUES (?,?,?,?,?,?)",
-                      (cid, n, json.dumps(plan, allow_nan=False), note, author, t))
-            c.execute("UPDATE cases SET updated_at=? WHERE id=?", (t, cid))
+            n = self._insert_version(c, cid, json.dumps(plan, allow_nan=False), note, author, t)
         return n
 
     def get_version(self, cid, n):
@@ -529,6 +555,11 @@ def _validate_guide(req):
     wv, wr = float(g.get("vc") or 0), float(g["W"]) / 2 + 32
     need(all(p.get("wing") is None or (isinstance(p.get("wing"), list) and len(p["wing"]) == 2 and all(_num(x) and abs(float(x) - wv) <= wr for x in p["wing"]) and float(p["wing"][0]) < float(p["wing"][1])) for p in planes),
          "planes[].wing must be [vLo, vHi] within W/2 + 32 mm of g.vc")
+    # a wing on an oblique cut follows it at most 45 mm past the body's ends (app.js WING_U_MAX)
+    wc, wl = float(g.get("uc") or 0), float(g["L"]) / 2
+    need(all(p.get("wing_u") is None or (p.get("wing") is not None and isinstance(p["wing_u"], list) and len(p["wing_u"]) == 2 and all(_num(x) for x in p["wing_u"])
+                                         and wl - 0.01 <= wc - float(p["wing_u"][0]) <= wl + 45.01 and wl - 0.01 <= float(p["wing_u"][1]) - wc <= wl + 45.01) for p in planes),
+         "planes[].wing_u must be [uLo, uHi], from the body's ends to 45 mm past them, with a wing")
     need(isinstance(screws, list) and all(isinstance(s, dict) and _vec(s.get("entry")) and _vec(s.get("dir")) and all(_num(s.get(k)) for k in ("d", "D", "sleeveH"))
                                           for s in screws), "screws must be a list of {entry, dir, d, D, sleeveH}")
     gap = req.get("gap")
@@ -828,8 +859,10 @@ def build_guide(req, progress=None):
         if pl.get("wing"):
             ext_pos = max(ext_pos, float(pl["wing"][1]) - vc - W / 2)
             ext_neg = max(ext_neg, vc - W / 2 - float(pl["wing"][0]))
-    lo = np.array([uc - L / 2 - 4, vc - W / 2 - 4 - ext_neg, -max(wrap + 10, 30) - max(0.0, L / 2 - 15) * 0.6])
-    hi = np.array([uc + L / 2 + 4, vc + W / 2 + 4 + ext_pos, clear + max(wall + max(max_sleeve, bridge), boss) + 6])
+    wing_us = [pl["wing_u"] for pl in planes if pl.get("wing_u")]
+    x_lo, x_hi = min([uc - L / 2] + [float(q[0]) for q in wing_us]), max([uc + L / 2] + [float(q[1]) for q in wing_us])
+    lo = np.array([x_lo - 4, vc - W / 2 - 4 - ext_neg, -max(wrap + 10, 30) - max(0.0, max(x_hi - uc, uc - x_lo) - 15) * 0.6])
+    hi = np.array([x_hi + 4, vc + W / 2 + 4 + ext_pos, clear + max(wall + max(max_sleeve, bridge), boss) + 6])
     # grow the box around both ends of every sleeve (a tilted or wide sleeve near an edge would otherwise be clipped and
     # capped by the grid); grown by whole grid steps so the nodes stay where the preview puts them
     for s in screws:
@@ -1035,7 +1068,7 @@ def build_guide(req, progress=None):
             clips.append((Nc, float(Nc @ to_f(c_["p"])) - float(c_.get("t") or 0)))
         if half > 0:
             slots.append((Nf, e, half, clips))
-            wings.append(tuple(float(x) for x in pl["wing"]) if pl.get("wing") and not clips else None)
+            wings.append(tuple(float(x) for x in pl["wing"] + (pl.get("wing_u") or [])) if pl.get("wing") and not clips else None)
 
     def slot_here(clips, i):
         """Where on slab i the slot exists (True everywhere for an unbounded slot)."""
@@ -1074,7 +1107,9 @@ def build_guide(req, progress=None):
         slots) or the bridge band inside the body edge, everything within `skirt` of real bone."""
         outer = abs(UU[i] - uc) - L / 2
         dde_i, dd_i = dde[i], dd[i]
-        far = (outer > 0) | (dde_i > top_hi + r)
+        # (a wing that follows its cut past the body's end, wing_u: only its rim is built there, as gkernel.js)
+        past = outer > 0 and with_slots and any(w and len(w) > 2 and w[2] < UU[i] < w[3] for w in wings)
+        far = (outer > 0 and not past) | (dde_i > top_hi + r)
         box = np.maximum(np.maximum(outer, box_v), wrap_at[i] - NN2)
         if stop:
             shadow = col_top[i][:, None] > NN2
@@ -1113,13 +1148,14 @@ def build_guide(req, progress=None):
                     vb, dep = av2 - W / 2 - flg, wrap_at[i] - NN2
                 else:
                     vb = np.maximum(VV2 - wg[1], wg[0] - VV2)
-                    dep = np.where(av2 > W / 2 + flg, w_dep, wrap_at[i] - NN2)
-                b_ = np.maximum(np.maximum(b_, vb), dep)
+                    dep = w_dep if outer > 0 else np.where(av2 > W / 2 + flg, w_dep, wrap_at[i] - NN2)
+                ou = max(UU[i] - wg[3], wg[2] - UU[i]) if wg is not None and len(wg) > 2 else outer
+                b_ = np.maximum(np.maximum(np.maximum(b_, vb), dep), ou)
                 rim = np.minimum(rim, b_ if m is None else np.where(m, b_, 1e3))
             for (Nf, e, half, _c), m in zip(slots, ins):
                 c_ = half - np.abs(Nf[0] * UU[i] + Nf[1] * VV2 + Nf[2] * NN2 - e)
                 rim = np.maximum(rim, c_ if m is None else np.where(m, c_, -1e3))
-            f = np.minimum(f, np.maximum(np.maximum(outer, rim), dd_i - dde_i - skirt))
+            f = np.minimum(f, np.maximum(rim, dd_i - dde_i - skirt))
         return np.where(far, np.maximum(outer, dde_i - top_hi), f).astype(np.float32)
     # pass 0 (no slots, no bridge limit) finds the body's own +v / -v edge per position along the guide: the bridge (the
     # rib across the saw slots) runs `bridge` wide inside that edge, not the box edge, so it never floats
@@ -1438,7 +1474,14 @@ class Handler(seg_server.Handler):
                     b = self._body()
                     if "plan" not in b:
                         raise HttpError(400, "plan required")
-                    return self._json(200, {"ok": True, "updated_at": st.put_draft(cid, b["plan"])})
+                    base = b.get("base_rev")
+                    if base is not None and (not isinstance(base, int) or isinstance(base, bool)):
+                        raise HttpError(400, "base_rev must be an integer")
+                    if b.get("on_conflict") not in (None, "version"):
+                        raise HttpError(400, 'on_conflict must be "version"')
+                    out = st.put_draft(cid, b["plan"], base, self._text(b, "by", limit=64), b.get("on_conflict") == "version",
+                                       self._text(b, "note"), self._text(b, "author", limit=MAX_NAME))
+                    return self._json(200, dict(out, ok=True))
                 if sub == "/versions" and method == "GET":
                     return self._json(200, st.list_versions(cid))
                 if sub == "/versions" and method == "POST":

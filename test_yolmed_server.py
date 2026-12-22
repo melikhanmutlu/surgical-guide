@@ -118,7 +118,7 @@ def main():
         st, r = J(call(base, "POST", "/cases", {"name": "Hasta B", "kind": "fibula", "fingerprint": "fp2"})); b_id = r["id"]
         st, lst = J(call(base, "GET", "/cases"))
         assert [c["id"] for c in lst] == [b_id, a] and lst[0]["n_versions"] == 0
-        assert set(lst[0]) == {"id", "name", "kind", "fingerprint", "updated_at", "n_versions"}
+        assert set(lst[0]) == {"id", "name", "kind", "fingerprint", "updated_at", "n_versions", "rev"}
         st, c = J(call(base, "GET", f"/cases/{a}"))
         assert c["draft"] is None and c["name"] == "Hasta A - mandibula" and c["updated_at"].endswith("Z")
         plan = {"planes": [{"p": [0, 0, 0], "N": [1, 0, 0]}], "segments": 2, "not": "çğış"}

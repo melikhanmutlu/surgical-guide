@@ -154,6 +154,7 @@ var GKernel = (function () {
     // the slot flange (plan A3, Lohn 2025): the slot rim (or the wall where there is no rim) carried slotFlange mm past
     // the body's edges across the guide (v), so the blade rests on a longer guiding face at each slot
     const flg = g.slotFlange > 0 ? g.slotFlange : 0, flH = bossH || g.wall, wingy = slots.some(s => s.wing), WING_DEPTH = 4;
+    const longW = slots.some(s => s.wing && s.wing.length > 2), xLo = Math.min(...slots.map(s => (s.wing && s.wing.length > 2 ? s.wing[2] : Infinity))), xHi = Math.max(...slots.map(s => (s.wing && s.wing.length > 2 ? s.wing[3] : -Infinity)));
     // the bridge (the rib that carries the body across the saw slots) runs along the body's own +v / -v edge at each
     // position along the guide: on a bone curved across v the box edge lies off the body, so a rib there would float
     const edgeV = new Float32Array(nx).fill(NaN);
@@ -172,7 +173,8 @@ var GKernel = (function () {
           const id = i + nx * (j + ny * k), uu = lo[0] + i * h, d = dd[id], dE = ddE[id], cl = relief && !padAt[i + nx * j] ? c + relief : c;
           const ev = edgeV[i], eT = pass === 0 || Number.isNaN(ev) ? 1e3 : (g.side > 0 ? ev - g.bridge - vv : vv - ev - g.bridge);
           const outer = Math.abs(uu - uc) - g.L / 2;
-          if (outer > 0 || dE > topHi + h) { F[id] = Math.max(outer, dE - topHi); continue; }
+          // (a wing that follows its cut past the body's end, s.wing [vLo, vHi, uLo, uHi]: only its rim is built there)
+          if ((outer > 0 && !(pass === 1 && longW && uu > xLo && uu < xHi)) || dE > topHi + h) { F[id] = Math.max(outer, dE - topHi); continue; }
           // box: guide length and width, depth below the wrap line (stops: a lip past the edge, only off the bone's shadow)
           const shadow = colTopBone[i + nx * j] > nn;
           let box = Math.max(outer, av - g.W / 2, wrapAt[i] - nn);
@@ -196,14 +198,14 @@ var GKernel = (function () {
             const ct = colTopBone[i + nx * j], wDep = (ct > -Infinity ? ct - WING_DEPTH : wrapAt[i]) - nn;
             for (const s of slots) {
               if (!inSl(s, uu, vv, nn) || (!flg && !s.wing)) continue;
-              const vb = s.wing ? Math.max(vv - s.wing[1], s.wing[0] - vv) : av - g.W / 2 - flg, dep = s.wing && av > g.W / 2 + flg ? wDep : wrapAt[i] - nn;
-              rim = Math.min(rim, Math.max(Math.abs(s.a * uu + s.b * vv + s.c * nn - s.e) - s.half - bossW, cl - dE, dE - c - flH, vb, dep));
+              const vb = s.wing ? Math.max(vv - s.wing[1], s.wing[0] - vv) : av - g.W / 2 - flg, dep = s.wing && (av > g.W / 2 + flg || outer > 0) ? wDep : wrapAt[i] - nn, ou = s.wing && s.wing.length > 2 ? Math.max(uu - s.wing[3], s.wing[2] - uu) : outer;
+              rim = Math.min(rim, Math.max(Math.abs(s.a * uu + s.b * vv + s.c * nn - s.e) - s.half - bossW, cl - dE, dE - c - flH, vb, dep, ou));
             }
             for (const s of slots) if (inSl(s, uu, vv, nn)) rim = Math.max(rim, s.half - Math.abs(s.a * uu + s.b * vv + s.c * nn - s.e));
             const f0 = F[id];
-            F[id] = Math.min(f0, Math.max(outer, rim, d - dE - skirt));
+            F[id] = Math.min(f0, Math.max(rim, d - dE - skirt));
             // a voxel only a wing made (past the body and its flange): not part of the body's own width (bodyW / bodyV)
-            if (wingy && f0 >= 0 && F[id] < 0 && av > g.W / 2 + flg) wingOnly[id] = 1;
+            if (wingy && f0 >= 0 && F[id] < 0 && (av > g.W / 2 + flg || outer > 0)) wingOnly[id] = 1;
           }
         }
       }

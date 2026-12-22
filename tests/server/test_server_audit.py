@@ -225,14 +225,52 @@ class T3_VersionIntegrity(Base):
         st, v = J(call(self.base, "GET", f"/cases/{cid}/versions/1"))
         self.assertEqual(v["plan"], {"v": 1})
 
-    def test_draft_lost_update_is_silent(self):
-        """Informational (design): two writers on one draft, last write wins, no conflict detection."""
+    def test_draft_without_a_revision_last_write_wins(self):
+        """A page that sends no base_rev (one loaded before revisions) keeps the old rule."""
         cid = self.new_case("lost update")
         call(self.base, "PUT", f"/cases/{cid}/draft", {"plan": {"by": "A"}})
         st, r = J(call(self.base, "PUT", f"/cases/{cid}/draft", {"plan": {"by": "B"}}))
         self.assertEqual(st, 200)
         st, c = J(call(self.base, "GET", f"/cases/{cid}"))
         self.assertEqual(c["draft"], {"by": "B"})
+
+    def test_draft_changed_elsewhere_is_not_overwritten(self):
+        """Denetim 9 I2-B13: two tabs on one case. The one that did not see the other's save gets a 409 and nothing is
+        written; while a page closes its plan is kept as a version; the page that saved last is never refused."""
+        cid = self.new_case("two tabs")
+        def put(plan, base, by, **kw):
+            return J(call(self.base, "PUT", f"/cases/{cid}/draft", dict({"plan": plan, "base_rev": base, "by": by}, **kw)))
+        draft = lambda: J(call(self.base, "GET", f"/cases/{cid}"))[1]
+        self.assertEqual(draft()["rev"], 0)
+        self.assertEqual(put({"a": 1}, 0, "A")[1]["rev"], 1)
+        self.assertEqual(put({"a": 2}, 0, "A")[1]["rev"], 2)          # a retry / a save sent while the last was on its way
+        self.assertEqual(put({"a": 2}, 2, "B")[1]["rev"], 2)          # the same plan is no change
+        st, _ = put({"b": 1}, 1, "B")
+        self.assertEqual(st, 409)
+        self.assertEqual((draft()["draft"], draft()["rev"]), ({"a": 2}, 2))
+        st, r = put({"b": 1}, 1, "B", on_conflict="version", note="n", author="Dr")
+        self.assertEqual((st, r["parked"], r["rev"]), (200, 1, 2))
+        self.assertEqual(draft()["draft"], {"a": 2})
+        self.assertEqual(J(call(self.base, "GET", f"/cases/{cid}/versions/1"))[1]["plan"], {"b": 1})
+        self.assertEqual(put({"b": 2}, 2, "B")[1]["rev"], 3)          # made from the current draft: saved
+        self.assertEqual(put({"a": 3}, 2, "A")[0], 409)               # now A is the one behind
+        self.assertEqual([c["rev"] for c in J(call(self.base, "GET", "/cases"))[1] if c["id"] == cid], [3])
+        for bad in ({"base_rev": "1"}, {"base_rev": True}, {"by": 5}, {"on_conflict": "drop"}):
+            self.assertEqual(J(call(self.base, "PUT", f"/cases/{cid}/draft", dict({"plan": {}}, **bad)))[0], 400)
+
+    def test_database_from_before_the_revisions_opens(self):
+        import tempfile, os
+        from common import yolmed_server as Y
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "old.sqlite")
+            c = sqlite3.connect(p)
+            c.execute("CREATE TABLE cases (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT, fingerprint TEXT, draft TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+            c.execute("INSERT INTO cases VALUES ('x', 'Eski', '', '', '{\"a\": 1}', 't', 't')")
+            c.commit(); c.close()
+            for _ in range(2):      # opened twice: the columns are added once
+                st = Y.CaseStore(p)
+            self.assertEqual((st.get_case("x")["draft"], st.get_case("x")["rev"]), ({"a": 1}, 0))
+            self.assertEqual(st.put_draft("x", {"a": 2}, 0, "A")["rev"], 1)
 
 
 # ------------------------------------------------------------------------------------------ static + traversal
